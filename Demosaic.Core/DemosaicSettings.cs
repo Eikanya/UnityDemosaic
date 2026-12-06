@@ -73,6 +73,11 @@ namespace DemosaicPlugin
         public ConfigEntry<string> MosaicMaterialShaderKeywords;
         public ConfigEntry<bool> MosaicForceRepatch;
         public ConfigEntry<bool> EnableMosaicKeywordOff;
+        public ConfigEntry<bool> EnableStaticMosaicOff;
+        public ConfigEntry<string> StaticMosaicTypeNames;
+        public ConfigEntry<string> StaticMosaicSwitchMembers;
+        public ConfigEntry<string> StaticMosaicBlockMethods;
+        public ConfigEntry<float> StaticMosaicRecheckInterval;
 
         // 解析后的关键词缓存（避免每次判定都 Split）
         public string[] ObjectKeywordArray;
@@ -92,6 +97,9 @@ namespace DemosaicPlugin
         public string[] MosaicGateMemberArray;
         public string[] MosaicMaterialPropertyArray;
         public string[] MosaicMaterialShaderArray;
+        public string[] StaticMosaicTypeNameArray;
+        public string[] StaticMosaicSwitchMemberArray;
+        public string[] StaticMosaicBlockMethodArray;
 
         private DemosaicSettings(ConfigFile config, ManualLogSource log)
         {
@@ -168,6 +176,16 @@ namespace DemosaicPlugin
             MosaicMaterialShaderKeywords = _config.Bind(SectionAdvanced, "MosaicMaterialShaderKeywords", "", "限定仅处理 Shader 名含此关键词的材质（留空=不限制）。");
             MosaicForceRepatch = _config.Bind(SectionAdvanced, "MosaicForceRepatch", false, "修改组件开关后重启一次组件（实验项，默认关）。");
             EnableMosaicKeywordOff = _config.Bind(SectionAdvanced, "EnableMosaicKeywordOff", true, "同时关闭材质与全局的马赛克 Shader Keyword。");
+            EnableStaticMosaicOff = _config.Bind(SectionAdvanced, "EnableStaticMosaicOff", true,
+                "关闭整局共用的静态马赛克系统（URP 全屏 Pass 型马赛克，如 RosyutsuH.GenitalMosaic）。");
+            StaticMosaicTypeNames = _config.Bind(SectionAdvanced, "StaticMosaicTypeNames", "RosyutsuH.GenitalMosaic",
+                "静态马赛克系统的类型全名（逗号分隔）。");
+            StaticMosaicSwitchMembers = _config.Bind(SectionAdvanced, "StaticMosaicSwitchMembers", "Enabled",
+                "静态类型上要强制置 false 的 bool 成员名（逗号分隔）。");
+            StaticMosaicBlockMethods = _config.Bind(SectionAdvanced, "StaticMosaicBlockMethods", "OnBeginCamera",
+                "要整段跳过的静态方法名（逗号分隔，典型为每相机回调）。");
+            StaticMosaicRecheckInterval = _config.Bind(SectionAdvanced, "StaticMosaicRecheckInterval", 1f,
+                "静态马赛克系统复查间隔（秒，0=禁用）。开关会被游戏切场景时写回 true，靠它压回去。");
         }
 
         public void RefreshKeywords()
@@ -189,6 +207,9 @@ namespace DemosaicPlugin
             MosaicGateMemberArray = Parse(MosaicGateMemberKeywords.Value);
             MosaicMaterialPropertyArray = Parse(MosaicMaterialPropertyKeywords.Value);
             MosaicMaterialShaderArray = Parse(MosaicMaterialShaderKeywords.Value);
+            StaticMosaicTypeNameArray = Parse(StaticMosaicTypeNames.Value);
+            StaticMosaicSwitchMemberArray = Parse(StaticMosaicSwitchMembers.Value);
+            StaticMosaicBlockMethodArray = Parse(StaticMosaicBlockMethods.Value);
         }
 
         public static string[] Parse(string raw)

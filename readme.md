@@ -13,6 +13,7 @@
 - **Renderer 材质 setter Hook**：实时捕获游戏运行时动态赋值的马赛克材质（零延迟）
 - **动态方法拦截**：按方法名关键词禁用游戏中施加马赛克的函数（高级功能）
 - **组件开关归零**：关闭挂在组件字段上的马赛克开关（如 LightID 的 `LIDPenetrator.enableMosaic`），**不替换材质槽**，适合"马赛克与本体共用同一材质"的游戏
+- **静态马赛克系统关闭**：关闭整局共用一个静态类、在 URP RenderGraph 全屏 Pass 里合成的马赛克（如 `RosyutsuH.GenitalMosaic`），关静态总开关 + 拦每相机回调，**不碰任何 Renderer / 材质**
 - **材质属性归零与马赛克 Pass 精准禁用**：自动归零材质上的马赛克属性、关闭马赛克 Shader Keyword，并枚举材质内所有渲染通道（Pass），**精准关闭命名的马赛克 Pass（如 `LID_MOSAIC`）及配套抓屏 `GrabPass`（`""`）**，完美保留同材质前序 Pass 的器官渲染与顶点形变
 - **白名单排除**：排除词机制防止误伤正常对象
 
@@ -50,7 +51,6 @@ ApplyToMaterial();         // 同步给材质
 - **如果只改组件字段或材质参数**：在开启了 `LID_SingleVariantMode` 的游戏里，编译后的 Pass 4 GPU 字节码（DXBC）直接裁掉了 `_LID_MosaicEnabled` 分支，并用 `imax(..., 4)` 将马赛克块锁死最小 4 像素、将输出 Alpha 硬编码为 `1.0`，导致 CPU 侧怎么改数值或拦函数都关不掉马赛克。
 
 因此插件通过**“组件 + 材质属性 + 关键字 + Pass 通道”四级联动**彻底解决（默认全自动开启，零配置生效）：
-
 1. **组件开关归零（`EnableMosaicSwitchOff`）**：找到 `LIDPenetrator` 等组件，将 `enableMosaic` / `mosaicRatio` / `mosaicMinPx` / `mosaicColor` 归零并调用 `ApplyToMaterial`；
 2. **材质属性与关键字归零（`EnableMaterialMosaicOff` + `EnableMosaicKeywordOff`）**：将材质上的 `_LID_Mosaic*` 等属性归零，并关闭 `[Toggle]` 关联的局部/全局关键字（含 `LID_MOSAIC`）；
 3. **同材质马赛克 Pass 手术刀级禁用 + 防块状拉扯变形（核心）**：通过 `material.passCount` 与 `material.GetPassName(p)` 遍历材质所有渲染通道，一旦发现通道名匹配马赛克关键词（如 Pass 4 `"LID_MOSAIC"`），立即调用：
@@ -58,6 +58,35 @@ ApplyToMaterial();         // 同步给材质
    - `material.SetShaderPassEnabled("", false)` —— 同步关掉前序无名 `GrabPass`（断掉抓屏数据源并节省显卡开销）；
    - 将 `_LID_BakedLength` / `_LID_Length` / `_LID_BlendshapeCount` / `_LID_Enabled` 置 `0` 并将 `_LID_Bake` 替换为全零贴图，防止接触动作时被 `MaterialPropertyBlock` 触发粗大块状网格变形；
    - **Pass 0~2（`FORWARD` / `FORWARD_ADD` / `SHADOW_CASTER`）原样保留**，从而同时实现“彻底去码 + 100% 保留原始精细模型与光影”。
+
+### 第五条处理路径：静态马赛克系统关闭（`EnableStaticMosaicOff`）
+
+还有一类更“干净”的实现：马赛克根本不是任何场景对象，而是**整局共用一个静态类**，沿用 URP 的每相机回调
+在 RenderGraph 里插一个全屏 Pass（掩膜 → 横纵降采样 → 合成像素块）。典型如 `Roshutsu_H` 的
+`RosyutsuH.GenitalMosaic`：
+
+```csharp
+static bool Enabled;                               // 私有静态总开关
+static Material s_mosaicMaterial;                  // 不挂在任何 Renderer 上
+static GenitalMosaic.MosaicPass s_pass;            // ScriptableRenderPass
+static void Hook()  => RenderPipelineManager.beginCameraRendering += OnBeginCamera;
+static void OnBeginCamera(ScriptableRenderContext ctx, Camera cam) { /* 建帧 + EnqueuePass */ }
+```
+
+这类系统**前四条路径全部落空**：对象名/材质名/Shader 名里没有任何马赛克关键词；材质是私有静态字段、
+没有材质槽可换；马赛克不在被渲染的材质里，`GetPassName` 也就无从下手。它只有两个可靠关闭点：
+
+| 关闭点 | 作用 | 单独使用的问题 |
+|--------|------|----------------|
+| 静态总开关（`Enabled = false`） | 系统自己不再建帧 / 不抓屏 | 游戏切场景、改设置、`ResetStatics` 时会写回 `true`，闪回一帧 |
+| 每相机回调（拦掉 `OnBeginCamera`） | Pass 永远不入队，稳如老狗 | 系统仍在每帧抓屏 + 降采样，白烧 GPU |
+
+插件两者都做（默认全自动，零配置生效）：按 `StaticMosaicRecheckInterval`（默认 1 秒）把总开关反复压回 `false`，
+并用 Harmony Prefix 让 `OnBeginCamera` 直接返回、跳过原方法。**不动任何 Renderer 与材质**，所以本体、光照、
+顶点形变都不受影响。
+
+> 不 Hook 材质 setter 的那条 IL2CPP 递归崩溃结论与此无关：那边是 DMD 包装器“回原方法”又落进同一 detour；
+> 这里 Prefix 返回 false 根本不进原方法，不存在自递归。
 
 ### 性能设计
 
@@ -149,6 +178,11 @@ ApplyToMaterial();         // 同步给材质
 | `MosaicMaterialPropertyKeywords` | `mosaic` | 材质上要处理的马赛克属性名 / Pass 名关键词，逗号分隔 |
 | `MosaicMaterialShaderKeywords` | *(空)* | 限定仅处理 Shader 名含此关键词的材质（留空表示不限制） |
 | `EnableMosaicKeywordOff` | `true` | 同时关闭材质局部与全局的马赛克 Shader Keyword（含 `[Toggle]` 关键字与 `LID_MOSAIC`） |
+| `EnableStaticMosaicOff` | `true` | 关闭整局共用的静态马赛克系统（URP 全屏 Pass 型，详见“第五条处理路径”） |
+| `StaticMosaicTypeNames` | `RosyutsuH.GenitalMosaic` | 目标静态类型全名（逗号分隔），找不到会每 5 秒重试 |
+| `StaticMosaicSwitchMembers` | `Enabled` | 要强制置 `false` 的静态 bool 成员名（逗号分隔，属性/字段都支持） |
+| `StaticMosaicBlockMethods` | `OnBeginCamera` | 要整段跳过的静态方法名（逗号分隔，典型是 URP 每相机回调） |
+| `StaticMosaicRecheckInterval` | `1` | 静态系统复查间隔（秒），`0` 禁用 |
 | `MosaicForceRepatch` | `false` | 修改组件开关后重启一次组件（实验项，默认关） |
 | `DisableMethods` | `false` | 方法名拦截（谨慎使用） |
 | `MethodDisableKeywords` | `mosaic,censor,moza` | 方法拦截关键词 |
@@ -267,6 +301,21 @@ Harmony 给 il2cpp 原生方法装 detour 后，DMD 包装器"回原方法"的�
 表现为进程级闪退（`Fatal error. AccessViolationException @ set_sharedMaterial`，catch 不住）。
 因此 `EnableMaterialSetterHook` 在 IL2CPP 下会被跳过并打一行警告，动态材质变更改由 `SetActive` / `Instantiate` 事件与监视列表兜底。
 
+### 日志里一条命中都没有，马赛克却还在（URP 全屏 Pass 型）
+
+前四条路径全哑、F11 导出里也找不到任何带 `mosaic` 字样的对象/材质 —— 说明马赛克不在场景里，而在渲染回调里。
+排查顺序：
+
+1. 反查程序集里的静态类名（`Assembly-CSharp` 的 `#Strings` 堆搜 `mosaic`），找形如 `XxxMosaic` 的**静态类**
+   （不是 MonoBehaviour —— `FindObjectsOfType` 永远拿不到它）；
+2. 看它有没有 `ScriptableRenderPass` 嵌套类、`OnBeginCamera(ScriptableRenderContext, Camera)`、
+   `RenderPipelineManager.beginCameraRendering` 订阅 —— 有就是本型；
+3. 把类型全名与总开关成员填进 `StaticMosaicTypeNames` / `StaticMosaicSwitchMembers`，
+   把每相机回调填进 `StaticMosaicBlockMethods`，日志会打印一行
+   `已关闭静态马赛克系统: <类型> | 开关置 false: ... | 已拦截: ...`；
+4. 若关掉回调后马赛克消失、但出现穿模/漏出，说明该回调还顺带做了遮挡处理（cutout），
+   把 `StaticMosaicBlockMethods` 清空，只保留总开关归零即可。
+
 ### 日志里看不到输出
 
 - `BepInEx/config/BepInEx.cfg` 的 `[Logging.Disk] AppendLog = false` 会让**每次启动都清空重写** `LogOutput.log`，上次导出的内容重启即消失；要留存改成 `true`。
@@ -290,6 +339,7 @@ IL2CPP 环境下 `GetTexturePropertyNameIDs` 可能触发 `AccessViolationExcept
 | `Demosaic.Core/DemosaicEngine.cs` | 引擎主文件：生命周期、场景扫描（时间预算分批）、监视列表、事件钩子、Camera/Decal 检测、导出、Harmony 安装 |
 | `Demosaic.Core/DemosaicEngine.Switch.cs` | 引擎 partial：组件开关归零（类型解析、实例缓存、字段反射计划） |
 | `Demosaic.Core/DemosaicEngine.MaterialFix.cs` | 引擎 partial：材质马赛克属性归零、关键字关闭、同材质马赛克 Shader Pass（如 `LID_MOSAIC` + `GrabPass`）精准禁用 |
+| `Demosaic.Core/DemosaicEngine.StaticSystem.cs` | 引擎 partial：静态马赛克系统关闭（静态总开关归零 + 每相机回调拦截，见“第五条处理路径”） |
 | `Demosaic.Core/DemosaicEngine.Diagnostics.cs` | 引擎 partial：F8 候选扫描 / F9 开关导出 / 资源与门控诊断 |
 | `Demosaic.Core/DemosaicSettings.cs` | 配置定义、关键词解析、旧版配置迁移 |
 | `Demosaic.Core/MosaicDetector.cs` | 多维判定 + 全维度缓存 |

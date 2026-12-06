@@ -22,8 +22,7 @@
   Harmony 给 il2cpp 原生方法装 detour 后，DMD 包装器「回原方法」的路径会再次落进同一 detour ⇒ 无限递归 ⇒ 击穿线程栈保护页 ⇒
   进程级闪退（`Fatal error. AccessViolationException @ set_sharedMaterial`，catch 不住）。
   实时材质捕获只走 `SetActive` / `Instantiate` 事件 + 监视列表；`ApplyMaterialSetterPatches` 在 IL2CPP 下整体空实现。
-- 马赛克开关可能**不在材质上，而在组件字段上**（典型：`PaconeSoft.LightID.LIDPenetrator` 的 `enableMosaic` / `mosaicRatio` /
-  `mosaicColor`，由 `ApplyToMaterial()` 推给该 mesh 自己的 shader）。这类走 `EnableMosaicSwitchOff`：**只关字段，不碰材质槽**。
+- 马赛克开关可能**不在材质上，而在组件字段上**（典型：`PaconeSoft.LightID.LIDPenetrator` 的 `enableMosaic` / `mosaicRatio` /  `mosaicColor`，由 `ApplyToMaterial()` 推给该 mesh 自己的 shader）。这类走 `EnableMosaicSwitchOff`：**只关字段，不碰材质槽**。
   ⚠ 不要让这类对象落进 `ShaderNameKeywords` / `ObjectNameKeywords` —— Smart 模式会替换材质槽，把本体一起变透明
   （症状：马赛克和器官一起消失）。排查用 F11（看 Shader 名，`LIDPatched` 即为该族）+ F9（看字段现值与目标材质）。
   另注：LID 代码在独立程序集 `LightIDSystem`，要用 `DisableMethods` 拦它必须把该程序集加进
@@ -36,6 +35,15 @@
   把它整体透明化（运行时实测确认命中）后码仍在。运行时手段（字段/属性/资产/补丁/方法劫持/全局属性/
   关键字/pass/换 shader/**按材质名透明化**）到此全部穷尽，**唯一剩下的路是离线改包**
   （改 bundle 里那个 shader 资产）。不要再重复任何运行时方案。
+- **第五类实现：静态系统 + URP 全屏 Pass**（已解案例 `Roshutsu_H` / `RosyutsuH.GenitalMosaic`，2026-12）：
+  马赛克既不是对象也不是材质槽 —— 静态类持有私有材质 `s_mosaicMaterial`，靠
+  `RenderPipelineManager.beginCameraRendering += OnBeginCamera` 在 RenderGraph 里插全屏 Pass
+  （掩膜 → 横纵降采样 → 合成），像素块由胶囊体掩膜 + 深度决定。
+  前四条路径全部落空（对象/材质/Shader 名无关键词、无材质槽、无 `GetPassName` 可关）。
+  关闭点只有两个，**两者都要**：`Enabled = false`（静态总开关）+ Prefix 拦 `OnBeginCamera`
+  （Pass 永不入队）。见 `DemosaicEngine.StaticSystem.cs` 与 `StaticMosaic*` 配置。
+  反查方法：`Assembly-CSharp.dll` 的 `#Strings` 堆搜 `mosaic`，找 `Abstract+Sealed` 的静态类。
+  ⚠ 不要把这类静态类塞进 `MosaicSwitchComponentTypes` —— 那条路径只认 MonoBehaviour。
 
 ## 构建
 

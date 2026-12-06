@@ -54,6 +54,19 @@ namespace DemosaicPlugin
         {
             return DemosaicEngine.Instance == null;
         }
+
+        /// <summary>
+        /// 静态马赛克系统的整段跳过（如 URP 的每相机回调 OnBeginCamera）。
+        ///
+        /// 这些方法由 StaticMosaicBlockMethods 白名单逐个 Patch，进到这里的一律是“要跳过”的，
+        /// 所以无条件返回 false：跳过原方法 ⇒ 马赛克的 fullscreen Pass 永远不会入队。
+        /// 注意这与 Renderer 材质 setter 的递归崩溃不是一回事：那边是 DMD 包装器“回原方法”又落进同一
+        /// detour，这里跳过原方法、根本不进原方法，不存在自递归。
+        /// </summary>
+        public static bool StaticSystemSkipPrefix()
+        {
+            return false;
+        }
     }
 
     [HarmonyPatch(typeof(GameObject), nameof(GameObject.SetActive))]

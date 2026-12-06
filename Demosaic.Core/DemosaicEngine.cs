@@ -172,6 +172,10 @@ namespace DemosaicPlugin
             if (_settings.EnableMosaicSwitchOff.Value)
                 ResolveSwitchTypes();
 
+            // 静态马赛克系统同理：能解析就提前解析，解析不到等 Update 里重试
+            if (_settings.EnableStaticMosaicOff.Value)
+                ResolveStaticTypes();
+
 #if DEMOSAIC_IL2CPP
             _sceneLoadedAction = new Action<Scene, LoadSceneMode>(OnSceneLoaded);
             _sceneUnloadedAction = new Action<Scene>(OnSceneUnloaded);
@@ -211,6 +215,10 @@ namespace DemosaicPlugin
 
             // 静态守卫跨插件重载存活，卸载时归零以免残留处理中状态
             _materialGuardDepth = 0;
+
+            // 补丁由入口类 UnpatchSelf 卸掉，引擎这侧放开引用，避免卸载后再往旧 Harmony 里加补丁
+            _harmony = null;
+            ResetStaticSystemCache();
 
             if (Instance == this) Instance = null;
         }
@@ -275,6 +283,21 @@ namespace DemosaicPlugin
                         ProcessMosaicSwitches();
                         _switchDirty = false;
                         ApplyMaterialMosaicFix();
+                    }
+                }
+            }
+
+            // 静态马赛克系统（URP 全屏 Pass 型）：开关会被游戏在切场景/改设置时写回 true，按间隔压回去
+            if (_settings.EnableStaticMosaicOff.Value)
+            {
+                float staticInterval = _settings.StaticMosaicRecheckInterval.Value;
+                if (staticInterval > 0f)
+                {
+                    _staticTimer += deltaTime;
+                    if (_staticTimer >= Mathf.Max(0.25f, staticInterval))
+                    {
+                        _staticTimer = 0f;
+                        ProcessStaticMosaicSystems();
                     }
                 }
             }
@@ -375,6 +398,16 @@ namespace DemosaicPlugin
                 ResetSwitchTypeCache();
                 _switchDirty = true;
                 _log.LogInfo($"配置 {key} 已更新，已重新解析马赛克开关组件并安排复查。");
+                return;
+            }
+
+            if (key.StartsWith("StaticMosaic", StringComparison.OrdinalIgnoreCase) ||
+                key == "EnableStaticMosaicOff")
+            {
+                _settings.RefreshKeywords();
+                ResetStaticSystemCache();
+                ProcessStaticMosaicSystems();
+                _log.LogInfo($"配置 {key} 已更新，已重新解析静态马赛克系统。");
                 return;
             }
 
@@ -922,6 +955,7 @@ namespace DemosaicPlugin
         // =====================================================================
         public void InstallPatches(Harmony harmony)
         {
+            _harmony = harmony;
             try
             {
                 harmony.PatchAll(typeof(DemosaicEngine).Assembly);
@@ -932,6 +966,10 @@ namespace DemosaicPlugin
 
                 if (_settings.DisableMethods.Value)
                     PatchMethodsByName(harmony);
+
+                // 静态马赛克系统的方法拦截放到补丁装好之后，且必须在这里跑一次：
+                // 否则要等到第一个复查周期才开始拦相机回调，进游戏的第一帧马赛克会漏出来
+                ProcessStaticMosaicSystems();
 
                 _log.LogInfo("Harmony 补丁应用成功，已启用实时对象拦截。");
             }
