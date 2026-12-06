@@ -40,6 +40,8 @@ namespace DemosaicPlugin
 
         private readonly List<StaticSystemState> _staticStates = new List<StaticSystemState>();
         private bool _staticResolved;
+        private int _staticAttempts;
+        private bool _staticWarned;
         private float _staticRetryAt;
         private float _staticTimer;
         private Harmony _harmony;
@@ -49,6 +51,8 @@ namespace DemosaicPlugin
         {
             _staticStates.Clear();
             _staticResolved = false;
+            _staticAttempts = 0;
+            _staticWarned = false;
             _staticRetryAt = 0f;
             _staticTimer = 0f;
         }
@@ -89,6 +93,14 @@ namespace DemosaicPlugin
             if (_staticStates.Count == 0)
             {
                 _staticRetryAt = Time.time + 5f;
+                // 程序集按需加载需要几轮，但一直找不到多半是类型名写错了 —— 让它在默认日志级别可见
+                _staticAttempts++;
+                if (_staticAttempts >= 6 && !_staticWarned)
+                {
+                    _staticWarned = true;
+                    _log.LogWarning($"仍未找到静态马赛克系统类型 [{string.Join(",", typeNames)}]，" +
+                                    "请确认 StaticMosaicTypeNames 与游戏程序集里的全名一致；本模块将保持重试。");
+                }
                 return false;
             }
 
