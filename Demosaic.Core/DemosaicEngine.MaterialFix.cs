@@ -67,7 +67,7 @@ private void TrackMaterialFixTarget(Renderer renderer)
             var materials = RuntimeInterop.GetSharedMaterials(renderer);
             if (materials == null) return;
 
-            for (int i = 0; i < materials.Length && i < 4; i++)
+            for (int i = 0; i < materials.Length; i++)
             {
                 var material = materials[i];
                 if (material == null) continue;
@@ -76,7 +76,8 @@ private void TrackMaterialFixTarget(Renderer renderer)
                 if (shader == null || !ShaderInScope(shader)) continue;
                 if (!HasMosaicProperty(shader) && !HasMosaicPass(material, shader)) continue;
 
-                if (_materialFixIds.Add(id)) _materialFixTargets.Add(renderer);
+                if (_materialFixIds.Add(id))
+                    _materialFixTargets.Add(new MaterialFixEntry { Renderer = renderer, RendererId = id });
                 return;
             }
         }
@@ -322,12 +323,14 @@ private bool ZeroMaterialMosaicProperties(Material material, out string detail)
                 if (passCount <= 1) return false;
 
                 List<string> disabledPasses = null;
+                bool hasNamedMosaicPass = false;
 
                 for (int p = 0; p < passCount; p++)
                 {
                     string passName = material.GetPassName(p) ?? string.Empty;
                     if (!string.IsNullOrEmpty(passName) && MosaicDetector.ContainsAny(passName, keywords))
                     {
+                        hasNamedMosaicPass = true;
                         if (material.GetShaderPassEnabled(passName))
                         {
                             material.SetShaderPassEnabled(passName, false);
@@ -337,16 +340,21 @@ private bool ZeroMaterialMosaicProperties(Material material, out string detail)
                     }
                 }
 
-                // 同时关闭无名 GrabPass ("") 以及无 LightMode 标签的默认附加通道 ("Always" / "SRPDefaultUnlit")，
-                // 并且每次复查都通过 GetShaderPassEnabled 检查：若组件 OnEnable / ApplyToMaterial 重新打开了通道，立刻再次关闭。
-                for (int i = 0; i < ExtraMosaicPassTags.Length; i++)
+                bool isLidMaterial = material.HasProperty("_LID_Bake");
+
+                // 仅当材质确有命名马赛克 Pass 或属于 LIDPatched 家族时，才关闭无名 GrabPass ("") 及
+                // Always/SRPDefaultUnlit 附加通道，避免误关普通 URP 卡通/Unlit 材质的主渲染通道。
+                if (hasNamedMosaicPass || isLidMaterial)
                 {
-                    string tag = ExtraMosaicPassTags[i];
-                    if (material.GetShaderPassEnabled(tag))
+                    for (int i = 0; i < ExtraMosaicPassTags.Length; i++)
                     {
-                        material.SetShaderPassEnabled(tag, false);
-                        disabledPasses = disabledPasses ?? new List<string>(8);
-                        disabledPasses.Add(tag.Length == 0 ? "\"\"" : tag);
+                        string tag = ExtraMosaicPassTags[i];
+                        if (material.GetShaderPassEnabled(tag))
+                        {
+                            material.SetShaderPassEnabled(tag, false);
+                            disabledPasses = disabledPasses ?? new List<string>(8);
+                            disabledPasses.Add(tag.Length == 0 ? "\"\"" : tag);
+                        }
                     }
                 }
 
@@ -354,7 +362,7 @@ private bool ZeroMaterialMosaicProperties(Material material, out string detail)
                 // 触发顶点着色器 (if (_LID_BakedLength > 0)) 读取 _LID_Bake 把模型拉扯截断成粗大块状柱体。
                 // 将 _LID_BakedLength / _LID_Length / _LID_BlendshapeCount 置 0 并把 _LID_Bake 替换为全 0 贴图，
                 // 使顶点着色器在入口处直接跳过变形分支，接触时也保持原始精细网格与正常立体光影。
-                if (material.HasProperty("_LID_Bake"))
+                if (isLidMaterial)
                 {
                     var zeroTex = GetOrCreateZeroBakeTex();
                     var curTex = material.GetTexture("_LID_Bake");
@@ -415,49 +423,82 @@ private bool ZeroMaterialMosaicProperties(Material material, out string detail)
             return result;
         }
 
-        /// <summary>把名单上所有材质里的马赛克属性归零。</summary>
+        /// <summary>对单个刚激活的 Renderer 立即执行材质属性归零，供 SetActive/Instantiate 热路径调用，避免全场景扫描。</summary>
+        internal void ApplyMaterialMosaicFixSingle(Renderer renderer)
+        {
+            if (!_settings.EnableMaterialMosaicOff.Value || renderer == null) return;
+
+            var materials = RuntimeInterop.GetSharedMaterials(renderer);
+            if (materials == null) return;
+
+            for (int m = 0; m < materials.Length; m++)
+            {
+                var material = materials[m];
+                if (material == null) continue;
+                ZeroMaterialMosaicProperties(material, out _);
+            }
+        }
+
+        /// <summary>把名单上所有材质里的马赛克属性归零（带单帧时间预算保护，清理已销毁对象的 ID）。</summary>
         internal void ApplyMaterialMosaicFix()
         {
             if (!_settings.EnableMaterialMosaicOff.Value) return;
             if (_materialFixTargets.Count == 0) return;
 
+            double budgetMs = Mathf.Max(0.5f, _settings.ScanTimeBudgetMs.Value);
+            _budgetWatch.Restart();
+
             int fixedCount = 0;
+            int checkedCount = 0;
             string sample = null;
 
             for (int i = _materialFixTargets.Count - 1; i >= 0; i--)
             {
-                var renderer = _materialFixTargets[i];
+                var entry = _materialFixTargets[i];
+                var renderer = entry.Renderer;
                 if (renderer == null)
                 {
+                    _materialFixIds.Remove(entry.RendererId);
                     _materialFixTargets.RemoveAt(i);
                     continue;
                 }
 
                 var materials = RuntimeInterop.GetSharedMaterials(renderer);
-                if (materials == null) continue;
-
-                for (int m = 0; m < materials.Length && m < 4; m++)
+                if (materials != null)
                 {
-                    var material = materials[m];
-                    if (material == null) continue;
-                    if (!ZeroMaterialMosaicProperties(material, out var detail)) continue;
-
-                    fixedCount++;
-                    if (sample == null)
+                    for (int m = 0; m < materials.Length; m++)
                     {
-                        var go = renderer.gameObject;
-                        sample = string.Concat(go != null ? go.name : "?", "/", material.name, " [", detail, "]");
+                        var material = materials[m];
+                        if (material == null) continue;
+                        if (!ZeroMaterialMosaicProperties(material, out var detail)) continue;
+
+                        fixedCount++;
+                        if (sample == null)
+                        {
+                            var go = renderer.gameObject;
+                            sample = string.Concat(go != null ? go.name : "?", "/", material.name, " [", detail, "]");
+                        }
                     }
                 }
+
+                checkedCount++;
+                if ((checkedCount & 31) == 0 && _budgetWatch.Elapsed.TotalMilliseconds >= budgetMs)
+                    break;
             }
+
+            _budgetWatch.Stop();
 
             if (fixedCount > 0)
                 _log.LogInfo($"已归零材质马赛克属性: {fixedCount} 个材质 | 例: {sample}");
         }
 
+        private struct MaterialFixEntry
+        {
+            public Renderer Renderer;
+            public int RendererId;
+        }
 
-
-        private readonly List<Renderer> _materialFixTargets = new List<Renderer>();
+        private readonly List<MaterialFixEntry> _materialFixTargets = new List<MaterialFixEntry>();
         private readonly HashSet<int> _materialFixIds = new HashSet<int>();
         private readonly Dictionary<int, ShaderPropEntry[]> _shaderPropCache = new Dictionary<int, ShaderPropEntry[]>();
         private readonly Dictionary<int, bool> _shaderHasMosaicPassCache = new Dictionary<int, bool>();

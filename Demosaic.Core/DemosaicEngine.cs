@@ -27,6 +27,12 @@ namespace DemosaicPlugin
         /// <summary>引擎使用的日志源，供补丁等静态上下文复用。</summary>
         public ManualLogSource Log => _log;
 
+        /// <summary>插件总开关状态，供 Harmony Prefix 在热禁用时即时放行。</summary>
+        internal bool IsPluginEnabled => _settings.EnablePlugin.Value;
+
+        /// <summary>静态马赛克系统拦截开关状态，供 Harmony Prefix 在热禁用时即时放行。</summary>
+        internal bool IsStaticMosaicOffEnabled => _settings.EnablePlugin.Value && _settings.EnableStaticMosaicOff.Value;
+
         /// <summary>材质 setter hook 递归保护：处理期间不再触发 hook。用计数支持嵌套。</summary>
         private static int _materialGuardDepth;
 
@@ -104,16 +110,17 @@ namespace DemosaicPlugin
         private PropertyInfo _decalMaterialProperty;
         private bool _decalProjectorResolved;
 
-        // 组件马赛克开关：目标类型解析结果 + 复查节流状态
+        // URP ScriptableRendererFeature 的反射解析结果（用于关闭挂在 RendererData 上的全屏马赛克 Feature）
+        private Type _urpFeatureType;
+        private MethodInfo _urpFeatureSetActive;
+        private PropertyInfo _urpFeatureIsActive;
+        private bool _urpFeatureResolved;
 
-
-        // 关键字猜测结果按属性名缓存：原实现每轮每属性都要 ToUpperInvariant + 拼 8 个字符串
-
-        // 目标组件实例列表缓存：FindObjectsOfType 是全场景遍历，没必要每轮（默认 1 秒）都做一次
-
-
-        // 材质马赛克属性归零：目标 Renderer 缓存 + Shader 属性表缓存（按 Shader 实例 ID）
-
+        // 跨线程事件转主线程消费：ConfigFile 与 AssemblyLoad 回调可能在后台线程触发，不得直接调用 Unity API
+        private readonly object _pendingEventsLock = new object();
+        private readonly HashSet<string> _pendingChangedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private volatile bool _pendingConfigReload;
+        private volatile bool _pendingAssemblyRescan;
 
         /// <summary>解析目标组件类型时不扫这些框架程序集，避免一次性反射上百个程序集造成卡顿。</summary>
         private static readonly string[] FrameworkAssemblyPrefixes =
@@ -148,10 +155,26 @@ namespace DemosaicPlugin
 
         private void Initialize()
         {
-            // 即使启动时被配置禁用也要先订阅 SettingChanged，
-            // 否则运行时把 EnablePlugin 改回 true 会永远停在半初始化状态。
+            // 即使启动时被配置禁用也要先订阅配置事件，
+            // 否则运行时把 EnablePlugin 改回 true 或外部 Reload 配置会停在半初始化状态。
             _config.SettingChanged += OnSettingChanged;
+            _config.ConfigReloaded += OnConfigReloaded;
+            AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoaded;
             TryActivate();
+        }
+
+        private void OnAssemblyLoaded(object sender, AssemblyLoadEventArgs args)
+        {
+            var asm = args?.LoadedAssembly;
+            if (asm == null || asm.IsDynamic) return;
+
+            string name;
+            try { name = asm.GetName().Name; }
+            catch { return; }
+            if (string.IsNullOrEmpty(name) || IsFrameworkAssembly(name)) return;
+
+            // AssemblyLoad 可能在后台线程触发，仅置标记由主线程 Update() 消费
+            _pendingAssemblyRescan = true;
         }
 
         /// <summary>幂等激活：准备透明材质、订阅场景事件并安排首次扫描。</summary>
@@ -195,6 +218,8 @@ namespace DemosaicPlugin
         public void Dispose()
         {
             _config.SettingChanged -= OnSettingChanged;
+            _config.ConfigReloaded -= OnConfigReloaded;
+            AppDomain.CurrentDomain.AssemblyLoad -= OnAssemblyLoaded;
 
             if (_sceneLoadedAction != null)
             {
@@ -238,6 +263,9 @@ namespace DemosaicPlugin
         // =====================================================================
         public void Update(float deltaTime)
         {
+            // 先消费跨线程排队的配置变更/重载与程序集加载信号（即便插件当前禁用也要处理，以便热开启）
+            DrainPendingEvents();
+
             if (!_settings.EnablePlugin.Value) return;
 
             if (_delayTimer >= 0f)
@@ -371,9 +399,90 @@ namespace DemosaicPlugin
             StartScan();
         }
 
+        private void OnConfigReloaded(object sender, EventArgs e)
+        {
+            _pendingConfigReload = true;
+        }
+
         private void OnSettingChanged(object sender, SettingChangedEventArgs e)
         {
-            var key = e.ChangedSetting.Definition.Key;
+            var key = e.ChangedSetting?.Definition?.Key;
+            if (string.IsNullOrEmpty(key)) return;
+
+            lock (_pendingEventsLock)
+                _pendingChangedKeys.Add(key);
+        }
+
+        /// <summary>在 Unity 主线程消费配置重载、配置项变更与程序集加载事件。</summary>
+        private void DrainPendingEvents()
+        {
+            if (_pendingAssemblyRescan)
+            {
+                _pendingAssemblyRescan = false;
+                if (_switchTypesResolved && (_switchTypes == null || _switchTypes.Length == 0))
+                {
+                    _switchTypesResolved = false;
+                    _switchResolveAttempts = 0;
+                    _switchResolveRetryAt = 0f;
+                }
+                if (_staticResolved && _staticStates.Count == 0)
+                {
+                    _staticResolved = false;
+                    _staticAttempts = 0;
+                    _staticRetryAt = 0f;
+                }
+            }
+
+            if (_pendingConfigReload)
+            {
+                _pendingConfigReload = false;
+                lock (_pendingEventsLock)
+                    _pendingChangedKeys.Clear();
+                ApplyConfigReloadOnMainThread();
+                return;
+            }
+
+            string[] keys = null;
+            lock (_pendingEventsLock)
+            {
+                if (_pendingChangedKeys.Count > 0)
+                {
+                    keys = new string[_pendingChangedKeys.Count];
+                    _pendingChangedKeys.CopyTo(keys);
+                    _pendingChangedKeys.Clear();
+                }
+            }
+
+            if (keys == null) return;
+            for (int i = 0; i < keys.Length; i++)
+                ApplySettingChangedOnMainThread(keys[i]);
+        }
+
+        private void ApplyConfigReloadOnMainThread()
+        {
+            _settings.RefreshKeywords();
+            ResetSwitchTypeCache();
+            ResetStaticSystemCache();
+            _shaderHasMosaicPassCache.Clear();
+            _detector.ClearCache();
+            ResetProcessedSets();
+
+            if (_settings.EnablePlugin.Value)
+            {
+                TryActivate();
+                ProcessStaticMosaicSystems();
+                StartScan();
+                _log.LogInfo("配置文件已整文件重载，已刷新缓存并重新扫描。");
+            }
+            else
+            {
+                CancelPendingWork();
+                _log.LogInfo("配置文件已重载且插件处于禁用状态，已停止扫描。");
+            }
+        }
+
+        private void ApplySettingChangedOnMainThread(string key)
+        {
             if (key == null) return;
 
             if (key == "EnablePlugin")
@@ -392,12 +501,26 @@ namespace DemosaicPlugin
                 return;
             }
 
-            if (key.StartsWith("MosaicSwitch", StringComparison.OrdinalIgnoreCase))
+            if (key.StartsWith("MosaicSwitch", StringComparison.OrdinalIgnoreCase) ||
+                key == "EnableMosaicSwitchOff" || key == "MosaicForceRepatch")
             {
                 _settings.RefreshKeywords();
                 ResetSwitchTypeCache();
                 _switchDirty = true;
                 _log.LogInfo($"配置 {key} 已更新，已重新解析马赛克开关组件并安排复查。");
+                return;
+            }
+
+            if (key.StartsWith("MosaicMaterial", StringComparison.OrdinalIgnoreCase) ||
+                key == "EnableMaterialMosaicOff" || key == "EnableMosaicKeywordOff")
+            {
+                _settings.RefreshKeywords();
+                _shaderHasMosaicPassCache.Clear();
+                _materialFixTargets.Clear();
+                _materialFixIds.Clear();
+                if (_settings.EnableMaterialMosaicOff.Value)
+                    StartScan();
+                _log.LogInfo($"配置 {key} 已更新，已刷新材质马赛克修复状态。");
                 return;
             }
 
@@ -514,6 +637,7 @@ namespace DemosaicPlugin
             }
 
             _processor.Process(renderer);
+            _detector.InvalidateRendererMemo(rendererId);
             _processedRendererIds.Add(rendererId);
             AddWatch(renderer, rendererId);
             return true;
@@ -534,6 +658,17 @@ namespace DemosaicPlugin
             if (_detector.IsMosaic(go))
             {
                 _processor.Process(go);
+                // 同步登记子树 Renderer 到已处理集合与监视列表，防止游戏几帧后重新赋回马赛克材质时漏检
+                var hitRenderers = go.GetComponentsInChildren<Renderer>(true);
+                for (int i = 0; i < hitRenderers.Length; i++)
+                {
+                    var r = hitRenderers[i];
+                    if (r == null) continue;
+                    int rId = r.GetInstanceID();
+                    _detector.InvalidateRendererMemo(rId);
+                    _processedRendererIds.Add(rId);
+                    AddWatch(r, rId);
+                }
                 return;
             }
 
@@ -553,17 +688,19 @@ namespace DemosaicPlugin
                 {
                     TrackMaterialFixTarget(r);
                     if (_materialFixIds.Contains(r.GetInstanceID()))
+                    {
+                        // 热路径只立刻修复当前这一个 Renderer 的材质，绝不在此处同步触发全场景 FindObjectsOfType
+                        ApplyMaterialMosaicFixSingle(r);
                         hasMaterialFix = true;
+                    }
                 }
             }
 
             if (hasMaterialFix)
             {
                 anyProcessed = true;
+                // 交由 Update() 的 0.25s 节流路径统一执行全场景开关复查，避免同帧批量激活卡顿
                 _switchDirty = true;
-                ProcessMosaicSwitches();
-                _switchDirty = false;
-                ApplyMaterialMosaicFix();
             }
 
             // 子树里出现过马赛克就不记干净，下次激活仍需复核
@@ -657,11 +794,15 @@ namespace DemosaicPlugin
                 }
                 if (!MaterialHookFrameDedup.Add(rendererId)) return;
 
+                // 材质刚刚被重新赋值，必须先使同帧旧数组缓存失效再检测
+                _detector.InvalidateRendererMemo(rendererId);
+
                 if (_detector.IsMosaic(renderer))
                 {
                     using (EnterMaterialGuard())
                     {
                         _processor.Process(renderer);
+                        _detector.InvalidateRendererMemo(rendererId);
                         _processedRendererIds.Add(rendererId);
                         AddWatch(renderer, rendererId);
                     }
@@ -707,6 +848,88 @@ namespace DemosaicPlugin
                     _processedCameraEffectIds.Add(compId);
                     _log.LogInfo($"已禁用 Camera 后处理组件: {typeName} (on {cam.gameObject.name})");
                 }
+            }
+
+            // 同时检查 URP ScriptableRendererFeature（挂在 RendererData 上的全屏马赛克 Feature）
+            ProcessUrpRendererFeatures(keywords);
+        }
+
+        private bool TryResolveUrpRendererFeature()
+        {
+            if (_urpFeatureResolved)
+                return _urpFeatureType != null && _urpFeatureSetActive != null;
+
+            _urpFeatureResolved = true;
+            try
+            {
+                _urpFeatureType =
+                    Type.GetType("UnityEngine.Rendering.Universal.ScriptableRendererFeature, Unity.RenderPipelines.Universal.Runtime")
+                    ?? Type.GetType("UnityEngine.Rendering.Universal.ScriptableRendererFeature, Unity.RenderPipelines.Universal");
+
+                if (_urpFeatureType != null)
+                {
+                    _urpFeatureSetActive = _urpFeatureType.GetMethod("SetActive", new[] { typeof(bool) });
+                    _urpFeatureIsActive = _urpFeatureType.GetProperty("isActive", BindingFlags.Public | BindingFlags.Instance);
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.LogDebug($"ScriptableRendererFeature 类型解析失败: {ex.Message}");
+            }
+
+            return _urpFeatureType != null && _urpFeatureSetActive != null;
+        }
+
+        private void ProcessUrpRendererFeatures(string[] keywords)
+        {
+            if (!TryResolveUrpRendererFeature()) return;
+
+            try
+            {
+#if DEMOSAIC_IL2CPP
+                var features = Resources.FindObjectsOfTypeAll(Il2CppType.From(_urpFeatureType));
+#else
+                var features = Resources.FindObjectsOfTypeAll(_urpFeatureType);
+#endif
+                if (features == null) return;
+
+                for (int i = 0; i < features.Length; i++)
+                {
+                    var raw = features[i];
+                    if (raw == null) continue;
+
+                    int id = raw.GetInstanceID();
+                    if (_processedCameraEffectIds.Contains(id)) continue;
+
+                    string assetName = raw.name;
+                    string typeName;
+#if DEMOSAIC_IL2CPP
+                    typeName = raw.GetIl2CppType()?.Name;
+#else
+                    typeName = raw.GetType().Name;
+#endif
+                    if (!MosaicDetector.ContainsAny(assetName, keywords) &&
+                        !MosaicDetector.ContainsAny(typeName, keywords))
+                        continue;
+
+                    var concrete = AsConcreteType(raw, _urpFeatureType);
+                    if (concrete == null) continue;
+
+                    if (_urpFeatureIsActive != null &&
+                        _urpFeatureIsActive.GetValue(concrete) is bool active && !active)
+                    {
+                        _processedCameraEffectIds.Add(id);
+                        continue;
+                    }
+
+                    _urpFeatureSetActive.Invoke(concrete, new object[] { false });
+                    _processedCameraEffectIds.Add(id);
+                    _log.LogInfo($"已禁用 URP ScriptableRendererFeature: {typeName ?? "?"} (name={assetName})");
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.LogDebug($"URP ScriptableRendererFeature 检测跳过: {ex.Message}");
             }
         }
 
@@ -781,7 +1004,7 @@ namespace DemosaicPlugin
             try
             {
 #if DEMOSAIC_IL2CPP
-                var decals = Object.FindObjectsOfType(Il2CppType.From(_decalProjectorType));
+                var decals = Object.FindObjectsOfType(Il2CppType.From(_decalProjectorType), true);
 #else
                 var decals = Object.FindObjectsOfType(_decalProjectorType, true);
 #endif
@@ -795,10 +1018,11 @@ namespace DemosaicPlugin
                     int decalId = raw.GetInstanceID();
                     if (_processedDecalIds.Contains(decalId)) continue;
 
+                    var concrete = AsConcreteType(raw, _decalProjectorType);
                     var behaviour = RuntimeInterop.AsMonoBehaviour(raw);
-                    if (behaviour == null) continue;
+                    if (concrete == null || behaviour == null) continue;
 
-                    var mat = RuntimeInterop.AsMaterial(_decalMaterialProperty.GetValue(behaviour));
+                    var mat = RuntimeInterop.AsMaterial(_decalMaterialProperty.GetValue(concrete));
                     if (mat != null && _detector.CheckMaterialFull(mat))
                     {
                         behaviour.enabled = false;
@@ -979,9 +1203,6 @@ namespace DemosaicPlugin
             }
         }
 
-        /// <summary>诊断：Hook 绘制调用（DrawMesh*/RenderMesh*）与全局属性写入（SetGlobal*），定位无名绘制者。</summary>
- 
- 
         private void ApplyInstantiatePatches(Harmony harmony)
         {
             var postfix = new HarmonyMethod(typeof(DemosaicPatches), nameof(DemosaicPatches.InstantiatePostfix));

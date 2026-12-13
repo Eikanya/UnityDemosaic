@@ -71,8 +71,6 @@ namespace DemosaicPlugin
 #endif
         }
 
-        /// <summary>任意对象转 Mesh（类型不符返回 null，不做硬转）。</summary>
- 
         /// <summary>反射取回的对象转 Material。</summary>
         public static Material AsMaterial(object obj)
         {
@@ -80,6 +78,16 @@ namespace DemosaicPlugin
             return obj is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase baseObj ? baseObj.TryCast<Material>() : null;
 #else
             return obj as Material;
+#endif
+        }
+
+        /// <summary>反射取回的对象转 Renderer。</summary>
+        public static Renderer AsRenderer(object obj)
+        {
+#if DEMOSAIC_IL2CPP
+            return obj is Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase baseObj ? baseObj.TryCast<Renderer>() : null;
+#else
+            return obj as Renderer;
 #endif
         }
 

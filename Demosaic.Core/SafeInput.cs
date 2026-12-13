@@ -14,6 +14,9 @@ namespace DemosaicPlugin
     {
         internal static ManualLogSource Log;
 
+        private static bool _bepInExInputInitialized;
+        private static PropertyInfo _bepInExInputCurrentProp;
+        private static MethodInfo _bepInExInputGetKeyDown;
         private static bool _legacyInputAvailable = true;
         private static bool _warned;
 
@@ -28,9 +31,13 @@ namespace DemosaicPlugin
         // 只用于 isPressed 回退路径的边沿检测（记录"已经按住"的键）
         private static readonly HashSet<KeyCode> HeldKeys = new HashSet<KeyCode>();
         private static readonly Dictionary<KeyCode, object> KeyControlCache = new Dictionary<KeyCode, object>();
+        private static object _cachedKeyboard;
 
         public static bool GetKeyDown(KeyCode key)
         {
+            if (TryBepInExUnityInputKeyDown(key, out bool bepPressed))
+                return bepPressed;
+
             if (_legacyInputAvailable)
             {
                 try
@@ -58,6 +65,68 @@ namespace DemosaicPlugin
             }
 
             return TryNewInputSystemKeyDown(key);
+        }
+
+        /// <summary>
+        /// 优先通过反射复用新版 BepInEx 6 内置的 BepInEx.UnityInput（兼容不含该类型的早期 6.0.0-be 构建）。
+        /// </summary>
+        private static bool TryBepInExUnityInputKeyDown(KeyCode key, out bool pressed)
+        {
+            pressed = false;
+            if (!_bepInExInputInitialized)
+            {
+                _bepInExInputInitialized = true;
+                try
+                {
+                    Type unityInputType = null;
+                    foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        var asmName = asm.GetName().Name;
+                        if (asmName == null || !asmName.StartsWith("BepInEx.Unity", StringComparison.Ordinal))
+                            continue;
+                        unityInputType = asm.GetType("BepInEx.UnityInput", false);
+                        if (unityInputType != null) break;
+                    }
+
+                    if (unityInputType != null)
+                    {
+                        _bepInExInputCurrentProp = unityInputType.GetProperty("Current", BindingFlags.Public | BindingFlags.Static);
+                        var inputInterface = _bepInExInputCurrentProp?.PropertyType;
+                        _bepInExInputGetKeyDown = inputInterface?.GetMethod("GetKeyDown", new[] { typeof(KeyCode) });
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log?.LogDebug($"解析 BepInEx.UnityInput 失败，将使用内置输入通道: {ex.Message}");
+                }
+            }
+
+            if (_bepInExInputCurrentProp == null || _bepInExInputGetKeyDown == null)
+                return false;
+
+            try
+            {
+                var current = _bepInExInputCurrentProp.GetValue(null);
+                if (current == null) return false;
+                if (_bepInExInputGetKeyDown.Invoke(current, new object[] { key }) is bool result)
+                {
+                    pressed = result;
+                    return true;
+                }
+            }
+            catch (TargetInvocationException tie) when (tie.InnerException is NullReferenceException)
+            {
+                // BepInEx 6 内置的 NewInputSystem.GetControl 未对 Keyboard.current 判空，无键盘或未就绪时直接返回 false
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _bepInExInputCurrentProp = null;
+                _bepInExInputGetKeyDown = null;
+                Log?.LogDebug($"BepInEx.UnityInput 调用失败（{ex.GetType().Name}），回退到内置输入通道。");
+            }
+
+            return false;
         }
 
         private static bool TryNewInputSystemKeyDown(KeyCode key)
@@ -106,22 +175,27 @@ namespace DemosaicPlugin
             }
         }
 
-        /// <summary>缓存 KeyControl 实例，避免每帧反射 Invoke。</summary>
+        /// <summary>缓存 KeyControl 实例，避免每帧反射 Invoke；键盘设备变化或未就绪时不缓存失效结果。</summary>
         private static object GetKeyControl(KeyCode key)
         {
+            var keyboard = _keyboardCurrentProp?.GetValue(null);
+            if (keyboard == null) return null;
+
+            if (!ReferenceEquals(keyboard, _cachedKeyboard))
+            {
+                _cachedKeyboard = keyboard;
+                KeyControlCache.Clear();
+            }
+
             if (KeyControlCache.TryGetValue(key, out var cached))
                 return cached;
 
-            object result = null;
-            var keyboard = _keyboardCurrentProp?.GetValue(null);
-            if (keyboard != null)
-            {
-                var keyEnum = GetKeyEnumValue(key);
-                if (keyEnum != null)
-                    result = _keyboardIndexer.Invoke(keyboard, new[] { keyEnum });
-            }
+            var keyEnum = GetKeyEnumValue(key);
+            if (keyEnum == null) return null;
 
-            KeyControlCache[key] = result;
+            var result = _keyboardIndexer.Invoke(keyboard, new[] { keyEnum });
+            if (result != null)
+                KeyControlCache[key] = result;
             return result;
         }
 
@@ -130,9 +204,10 @@ namespace DemosaicPlugin
             if (_keyEnumType == null) return null;
             if (!KeyEnumCache.TryGetValue(key, out var keyObj))
             {
+                string mappedName = MapKeyCodeName(key);
                 try
                 {
-                    keyObj = Enum.Parse(_keyEnumType, key.ToString(), true);
+                    keyObj = Enum.Parse(_keyEnumType, mappedName, true);
                 }
                 catch
                 {
@@ -141,6 +216,27 @@ namespace DemosaicPlugin
                 KeyEnumCache[key] = keyObj;
             }
             return keyObj;
+        }
+
+        private static string MapKeyCodeName(KeyCode key)
+        {
+            string name = key.ToString();
+            if (name.StartsWith("Alpha", StringComparison.Ordinal) && name.Length == 6)
+                return "Digit" + name[5];
+            if (name.StartsWith("Keypad", StringComparison.Ordinal))
+                return "Numpad" + name.Substring(6);
+
+            return key switch
+            {
+                KeyCode.Return => "Enter",
+                KeyCode.BackQuote => "Backquote",
+                KeyCode.Backslash => "Backslash",
+                KeyCode.LeftBracket => "LeftBracket",
+                KeyCode.RightBracket => "RightBracket",
+                KeyCode.LeftControl => "LeftCtrl",
+                KeyCode.RightControl => "RightCtrl",
+                _ => name
+            };
         }
 
         private static void InitializeNewInputSystem()

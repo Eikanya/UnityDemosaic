@@ -48,7 +48,7 @@ internal void DumpMosaicSwitches()
                 try
                 {
 #if DEMOSAIC_IL2CPP
-                    var instances = Object.FindObjectsOfType(Il2CppType.From(type));
+                    var instances = Object.FindObjectsOfType(Il2CppType.From(type), true);
 #else
                     var instances = Object.FindObjectsOfType(type, true);
 #endif
@@ -496,7 +496,7 @@ private void AppendAssetScan(StringBuilder buffer)
                     Material material = null;
                     try
                     {
-                        if (materialProperty != null) material = materialProperty.GetValue(graphic) as Material;
+                        if (materialProperty != null) material = RuntimeInterop.AsMaterial(materialProperty.GetValue(graphic));
                     }
                     catch (Exception) { }
 
@@ -605,7 +605,7 @@ private void AppendAssetScan(StringBuilder buffer)
                             for (int m = 0; m < materialCount && m < 4; m++)
                             {
                                 Material material = null;
-                                try { material = getMaterialMethod.Invoke(canvasRenderer, new object[] { m }) as Material; }
+                                try { material = RuntimeInterop.AsMaterial(getMaterialMethod.Invoke(canvasRenderer, new object[] { m })); }
                                 catch (Exception) { continue; }
                                 if (material == null) continue;
 
@@ -614,7 +614,7 @@ private void AppendAssetScan(StringBuilder buffer)
 
                                 found++;
                                 // 同理：CanvasRenderer 也是 Component 而非 MonoBehaviour
-                                var component = canvasRenderer as Component;
+                                var component = RuntimeInterop.AsComponent(canvasRenderers[i]);
                                 var go = component != null ? component.gameObject : null;
                                 buffer.Append("   - GO='").Append(go != null ? go.name : "?")
                                       .Append("' active=").Append(go != null && go.activeInHierarchy)
@@ -803,7 +803,7 @@ private void AppendMosaicGates(StringBuilder buffer, ref int reported)
                 try
                 {
 #if DEMOSAIC_IL2CPP
-                    var instances = Object.FindObjectsOfType(Il2CppType.From(type));
+                    var instances = Object.FindObjectsOfType(Il2CppType.From(type), true);
 #else
                     var instances = Object.FindObjectsOfType(type, true);
 #endif

@@ -43,10 +43,6 @@ namespace DemosaicPlugin
                     ? _materialProvider.Get()
                     : null;
 
-                // 透明化时关闭阴影，避免透明面片继续投射出黑色阴影块
-                if (mode == RemoveMode.Transparent || mode == RemoveMode.Smart)
-                    DisableShadows(go.GetComponentsInChildren<Renderer>(true));
-
                 switch (mode)
                 {
                     case RemoveMode.Disable:
@@ -64,6 +60,7 @@ namespace DemosaicPlugin
                         if (material != null && materials != null && materials.Length > 0)
                         {
                             RuntimeInterop.SetSharedMaterials(renderer, GetTransparentMaterials(materials.Length, material));
+                            DisableShadows(renderer);
                         }
                         else
                         {
@@ -111,9 +108,6 @@ namespace DemosaicPlugin
                     ? _materialProvider.Get()
                     : null;
 
-                if (mode == RemoveMode.Transparent || mode == RemoveMode.Smart)
-                    DisableShadows(new[] { renderer });
-
                 switch (mode)
                 {
                     case RemoveMode.Smart when material != null:
@@ -126,6 +120,7 @@ namespace DemosaicPlugin
                         if (materials != null && materials.Length > 0)
                         {
                             RuntimeInterop.SetSharedMaterials(renderer, GetTransparentMaterials(materials.Length, material));
+                            DisableShadows(renderer);
                             if (_settings.LogProcessedObjects.Value)
                                 _log?.LogInfo($"已去除马赛克 (透明模式): {renderer.name}");
                             return;
@@ -156,6 +151,7 @@ namespace DemosaicPlugin
             }
 
             bool changed = false;
+            bool allTransparent = true;
             for (int i = 0; i < materials.Length; i++)
             {
                 if (IsMosaicMaterial(materials[i]))
@@ -163,11 +159,18 @@ namespace DemosaicPlugin
                     materials[i] = transparentMaterial;
                     changed = true;
                 }
+                else if (materials[i] != transparentMaterial)
+                {
+                    allTransparent = false;
+                }
             }
 
             if (changed)
             {
                 RuntimeInterop.SetSharedMaterials(renderer, materials);
+                // 仅当全部材质槽均已透明化时关闭阴影，避免误关角色本体的正常阴影
+                if (allTransparent)
+                    DisableShadows(renderer);
                 if (_settings.LogProcessedObjects.Value)
                     _log?.LogInfo($"已去除马赛克 (智能模式 - 仅替换马赛克材质槽): {renderer.name}");
                 return;
@@ -178,6 +181,7 @@ namespace DemosaicPlugin
             if (_detector != null && _detector.IsObjectNameOrParentMosaic(renderer.gameObject))
             {
                 RuntimeInterop.SetSharedMaterials(renderer, GetTransparentMaterials(materials.Length, transparentMaterial));
+                DisableShadows(renderer);
                 if (_settings.LogProcessedObjects.Value)
                     _log?.LogInfo($"已去除马赛克 (智能模式 - 全透明回退): {renderer.name}");
             }
@@ -214,22 +218,17 @@ namespace DemosaicPlugin
             return materials;
         }
 
-        private static void DisableShadows(Renderer[] renderers)
+        private static void DisableShadows(Renderer renderer)
         {
-            if (renderers == null) return;
-            for (int i = 0; i < renderers.Length; i++)
+            if (renderer == null) return;
+            try
             {
-                var renderer = renderers[i];
-                if (renderer == null) continue;
-                try
-                {
-                    renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-                    renderer.receiveShadows = false;
-                }
-                catch
-                {
-                    // 部分 Renderer 类型不支持阴影设置
-                }
+                renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                renderer.receiveShadows = false;
+            }
+            catch
+            {
+                // 部分 Renderer 类型不支持阴影设置
             }
         }
     }

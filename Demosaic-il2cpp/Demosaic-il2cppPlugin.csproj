@@ -3,6 +3,7 @@
   <!-- 通用属性（框架/语言版本/版本号/NoWarn）见仓库根目录的 Directory.Build.props -->
 
   <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
     <AssemblyName>Demosaic.IL2CPP</AssemblyName>
     <!-- 共享源码里的 IL2CPP 分支由该常量切换 -->
     <DefineConstants>$(DefineConstants);DEMOSAIC_IL2CPP</DefineConstants>

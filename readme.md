@@ -147,14 +147,14 @@ static void OnBeginCamera(ScriptableRenderContext ctx, Camera cam) { /* 建帧 +
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
-| `ObjectNameKeywords` | `mosaic,censored,pixelated,mozic,mazic,mozaic,moza` | 对象名关键词 |
-| `MaterialNameKeywords` | `mosaic,censored,pixel,mozic,mazic,moza` | 材质名关键词 |
-| `ShaderNameKeywords` | `mosaic,pixelate,censor,moza,mozic,mazic,mozaic` | Shader 名关键词 |
-| `ShaderPropertyKeywords` | `_PixelSize,_BlockSize,_MosaicFactor` | Shader 属性名关键词 |
+| `ObjectNameKeywords` | `mosaic,censor,censored,pixelate,pixelated,mozic,mazic,mozaic,mozaik,moza` | 对象名关键词（逗号分隔，子串匹配） |
+| `MaterialNameKeywords` | `mosaic,censor,censored,pixelate,pixelated,mozic,mazic,mozaic,mozaik,moza` | 材质名关键词（已避开宽泛的 `pixel` 以防误伤像素风/字体材质） |
+| `ShaderNameKeywords` | `mosaic,pixelate,pixelated,censor,moza,mozic,mazic,mozaic,mozaik` | Shader 名关键词 |
+| `ShaderPropertyKeywords` | `_PixelSize,_BlockSize,_MosaicFactor,_MosaicSize,_MosaicScale,_MosaicStrength,_MosaicIntensity,_MosaicAmount` | Shader 属性名关键词 |
 | `ShaderPropertyValueThreshold` | `0` | 数值型属性（Float / Range / Int）**大于**此值才判定马赛克生效；`0` 表示只要非 0 就算生效。Color / Vector / Texture 类属性仍按名命中 |
-| `MeshNameKeywords` | `censor,mosaic,moza,mozic,mazic,mozaic` | 网格名关键词 |
-| `TextureKeywords` | `mosaic` | 纹理名关键词 |
-| `EnableTextureDetection` | Mono `true` / IL2CPP `false` | 是否启用纹理名检测（IL2CPP 下有崩溃风险，默认关闭） |
+| `MeshNameKeywords` | `censor,censored,mosaic,pixelate,pixelated,moza,mozic,mazic,mozaic,mozaik` | 网格名关键词 |
+| `TextureKeywords` | `mosaic,censor,censored,mozaic` | 纹理名关键词 |
+| `EnableTextureDetection` | Mono `true` / IL2CPP `false` | 是否启用纹理名检测（IL2CPP 下有 interop 开销，默认关闭） |
 | `ComponentNameKeywords` | *(空)* | 组件名关键词 |
 | `ExclusionKeywords` | *(空)* | 白名单关键词，命中后不处理 |
 
@@ -162,24 +162,24 @@ static void OnBeginCamera(ScriptableRenderContext ctx, Camera cam) { /* 建帧 +
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
-| `EnableCameraEffectDetection` | `true` | Camera 后处理组件检测 |
-| `CameraEffectKeywords` | `mosaic,censor,pixelat,moza,mozic,mazic` | Camera 组件名关键词 |
+| `EnableCameraEffectDetection` | `true` | Camera 后处理组件及 URP `ScriptableRendererFeature` 检测 |
+| `CameraEffectKeywords` | `mosaic,censor,pixelat,moza,mozic,mazic,mozaic,mozaik` | Camera 后处理组件及 URP `ScriptableRendererFeature` 关键词 |
 | `EnableDecalDetection` | `true` | Projector/DecalProjector 检测 |
 | `EnableMaterialSetterHook` | `true` | Renderer 材质 setter 实时 Hook。**IL2CPP 下会被自动跳过**（见下方"IL2CPP 不 Hook 材质 setter"） |
 | `EnableMosaicSwitchOff` | `true` | 关闭「马赛克开关挂在组件字段上」的马赛克（详见上文"第三条处理路径"） |
 | `MosaicSwitchComponentTypes` | `LIDPenetrator` | 目标组件类型名关键词（同时匹配类型短名与全名），留空则关闭本功能 |
-| `MosaicSwitchFieldKeywords` | `enableMosaic,mosaicRatio,mosaicMinPx,mosaicColor` | 要归零的字段名关键词，逗号分隔 |
-| `MosaicSwitchApplyMethods` | `ApplyToMaterial,ApplyToMaterials` | 字段改完后调用的无参同步方法名，留空表示不做额外同步 |
+| `MosaicSwitchFieldKeywords` | `enableMosaic,useMosaic,showMosaic,isMosaic,mosaicEnable,mosaicMode,mosaicRatio,mosaicMinPx,mosaicColor,enableCensor,censorEnable` | 要归零/关闭的字段或属性名关键词，逗号分隔（支持 `bool` / `float` / `int` / `Color` / `Enum`） |
+| `MosaicSwitchApplyMethods` | `ApplyToMaterial,ApplyToMaterials,ApplyMosaic,UpdateMosaic,RefreshMosaic` | 字段改完后调用的同步方法名（支持无参方法及单 `bool` 参数方法，留空表示不做额外同步） |
 | `MosaicSwitchColorAlpha` | `0` | Color 类字段要设置的 alpha 值（本作 0 = 完全原图；语义相反的游戏改成 1） |
 | `MosaicSwitchRecheckInterval` | `1` | 组件开关复查间隔（秒），`0` 禁用 |
 | `ExportSwitchKey` | `F9` | 导出场景中的马赛克开关组件（字段现值 + 目标材质 shaderKeywords）到日志 |
 | `ScanCandidatesKey` | `F8` | 扫描并导出场景可疑马赛克物件、材质属性与门控组件到日志 |
 | `EnableMaterialMosaicOff` | `true` | 归零材质上的马赛克属性，并自动禁用材质内的马赛克 Shader Pass（如 `LID_MOSAIC` 与配套无名 `GrabPass`） |
-| `MosaicMaterialPropertyKeywords` | `mosaic` | 材质上要处理的马赛克属性名 / Pass 名关键词，逗号分隔 |
+| `MosaicMaterialPropertyKeywords` | `mosaic,censor,pixelate` | 材质上要处理的马赛克属性名 / Pass 名关键词，逗号分隔 |
 | `MosaicMaterialShaderKeywords` | *(空)* | 限定仅处理 Shader 名含此关键词的材质（留空表示不限制） |
 | `EnableMosaicKeywordOff` | `true` | 同时关闭材质局部与全局的马赛克 Shader Keyword（含 `[Toggle]` 关键字与 `LID_MOSAIC`） |
 | `EnableStaticMosaicOff` | `true` | 关闭整局共用的静态马赛克系统（URP 全屏 Pass 型，详见“第五条处理路径”） |
-| `StaticMosaicTypeNames` | `RosyutsuH.GenitalMosaic` | 目标静态类型全名（逗号分隔），找不到会每 5 秒重试 |
+| `StaticMosaicTypeNames` | `RosyutsuH.GenitalMosaic` | 目标静态类型全名（逗号分隔），找不到会每 5 秒重试（上限 6 次，新程序集加载后自动重试） |
 | `StaticMosaicSwitchMembers` | `Enabled` | 要强制置 `false` 的静态 bool 成员名（逗号分隔，属性/字段都支持） |
 | `StaticMosaicBlockMethods` | `OnBeginCamera` | 要整段跳过的静态方法名（逗号分隔，典型是 URP 每相机回调） |
 | `StaticMosaicRecheckInterval` | `1` | 静态系统复查间隔（秒），`0` 禁用 |
@@ -233,7 +233,7 @@ dotnet build Demosaic-mono/DemosaicPlugin.csproj -c Release
 ```
 
 产出路径：
-- IL2CPP: `Demosaic-il2cpp/bin/Release/netstandard2.1/Demosaic.IL2CPP.dll`
+- IL2CPP: `Demosaic-il2cpp/bin/Release/net6.0/Demosaic.IL2CPP.dll`
 - Mono: `Demosaic-mono/bin/Release/netstandard2.1/demosaic-mono.dll`
 
 ## 常见问题

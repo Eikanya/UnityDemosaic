@@ -2,7 +2,6 @@ using System;
 using BepInEx;
 using BepInEx.Unity.IL2CPP;
 using HarmonyLib;
-using Il2CppInterop.Runtime.Injection;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -23,7 +22,7 @@ namespace DemosaicPlugin
         {
             _engine = DemosaicEngine.Create(Log, Config);
 
-            ClassInjector.RegisterTypeInIl2Cpp<PluginLifecycleManager>();
+            // BepInEx 6 的 BasePlugin.AddComponent 内部会自动判重并注册 Il2Cpp 类型，避免重载时重复注册异常
             _lifecycle = AddComponent<PluginLifecycleManager>();
 
             _harmony = new Harmony("demosaic.il2cpp");
@@ -36,12 +35,13 @@ namespace DemosaicPlugin
 
             if (_lifecycle != null)
             {
-                Object.Destroy(_lifecycle.gameObject);
+                // AddComponent 挂载在 BepInEx 共享的 ManagerObject 上，只能销毁自身组件，不能销毁宿主 GameObject
+                Object.Destroy(_lifecycle);
                 _lifecycle = null;
             }
 
             _engine?.Dispose();
-            return base.Unload();
+            return true;
         }
     }
 

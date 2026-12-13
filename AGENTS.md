@@ -62,7 +62,9 @@ dotnet build Demosaic-il2cpp/Demosaic-il2cppPlugin.csproj -c Release
 dotnet build Demosaic-mono/DemosaicPlugin.csproj -c Release
 ```
 
-产出路径：`<变体>/bin/Release/netstandard2.1/`
+产出路径：
+- IL2CPP：`Demosaic-il2cpp/bin/Release/net6.0/Demosaic.IL2CPP.dll`
+- Mono：`Demosaic-mono/bin/Release/netstandard2.1/demosaic-mono.dll`
 
 ## 依赖获取
 
@@ -96,7 +98,7 @@ UnityEngine DLL 来自目标游戏安装目录：
 
 ## 框架约束
 
-- 目标框架：`netstandard2.1`
+- 目标框架：IL2CPP 为 `net6.0`（对齐 BepInEx 6 CoreCLR），Mono 为 `netstandard2.1`
 - BepInEx 版本：6.0.0-be（pre-release）
 - C# 语言版本：10.0
 - Nullable：禁用

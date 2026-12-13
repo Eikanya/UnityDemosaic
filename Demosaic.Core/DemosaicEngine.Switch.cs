@@ -19,7 +19,10 @@ namespace DemosaicPlugin
     /// </summary>
     internal sealed partial class DemosaicEngine
     {
-private bool ResolveSwitchTypes()
+        private const int MaxSwitchResolveAttempts = 6;
+        private int _switchResolveAttempts;
+
+        private bool ResolveSwitchTypes()
         {
             if (_switchTypesResolved)
                 return _switchTypes != null && _switchTypes.Length > 0;
@@ -29,7 +32,7 @@ private bool ResolveSwitchTypes()
             var keywords = _settings.MosaicSwitchTypeKeywordArray;
             if (keywords == null || keywords.Length == 0)
             {
-                _switchResolveRetryAt = Time.time + 5f;
+                _switchTypesResolved = true;
                 if (!_switchTypesWarned)
                 {
                     _switchTypesWarned = true;
@@ -67,12 +70,22 @@ private bool ResolveSwitchTypes()
 
             if (found.Count == 0)
             {
-                // 程序集可能还没加载完（插件刚启动时），过几秒再试，避免永久放弃
-                _switchResolveRetryAt = Time.time + 5f;
-                if (!_switchTypesWarned)
+                // 程序集可能还没加载完（插件刚启动时），有限次重试后停止轮询；
+                // 若后续有新程序集加载，由 OnAssemblyLoaded 重新唤醒，避免整局每 5 秒全量反射。
+                _switchResolveAttempts++;
+                if (_switchResolveAttempts >= MaxSwitchResolveAttempts)
                 {
-                    _switchTypesWarned = true;
-                    _log.LogDebug($"暂未找到马赛克开关组件类型 [{string.Join(",", keywords)}]，将持续重试。");
+                    _switchTypesResolved = true;
+                    _log.LogDebug($"未找到马赛克开关组件类型 [{string.Join(",", keywords)}]，已停止定期重试（新程序集加载时会自动再检）。");
+                }
+                else
+                {
+                    _switchResolveRetryAt = Time.time + 5f;
+                    if (!_switchTypesWarned)
+                    {
+                        _switchTypesWarned = true;
+                        _log.LogDebug($"暂未找到马赛克开关组件类型 [{string.Join(",", keywords)}]，将有限重试。");
+                    }
                 }
                 return false;
             }
@@ -96,11 +109,12 @@ private static bool IsFrameworkAssembly(string assemblyName)
             return false;
         }
 
-private void ResetSwitchTypeCache()
+        private void ResetSwitchTypeCache()
         {
             _switchTypes = null;
             _switchTypesResolved = false;
             _switchTypesWarned = false;
+            _switchResolveAttempts = 0;
             _switchResolveRetryAt = 0f;
             _switchLoggedIds.Clear();
             _switchInstanceCache.Clear();
@@ -108,10 +122,20 @@ private void ResetSwitchTypeCache()
             _switchFieldPlanCache.Clear();
         }
 
-internal void ProcessMosaicSwitches()
+        internal void ProcessMosaicSwitches()
         {
             if (!_settings.EnableMosaicSwitchOff.Value) return;
             if (!ResolveSwitchTypes()) return;
+
+            // 在遍历全部类型之前统一刷新一次实例缓存，避免多开关类型时后一个类型把前一个类型的缓存清掉
+            if (_switchDirty ||
+                _switchInstancesRefreshedAt < 0f ||
+                Time.time - _switchInstancesRefreshedAt >= SwitchInstanceRefreshSeconds)
+            {
+                _switchInstanceCache.Clear();
+                _switchInstancesRefreshedAt = Time.time;
+                _switchDirty = false;
+            }
 
             for (int t = 0; t < _switchTypes.Length; t++)
             {
@@ -190,7 +214,38 @@ private static bool TryComputeSwitchValue(Type valueType, object current, float 
                 return true;
             }
 
+            if (valueType.IsEnum)
+            {
+                object offValue = ResolveEnumOffValue(valueType);
+                if (offValue == null || Equals(current, offValue)) return false;
+                replacement = offValue;
+                return true;
+            }
+
             return false;
+        }
+
+        private static readonly string[] EnumOffCandidateNames = { "Off", "None", "Disabled", "Disable", "Hidden", "NoMosaic" };
+
+        private static object ResolveEnumOffValue(Type enumType)
+        {
+            try
+            {
+                var names = Enum.GetNames(enumType);
+                for (int c = 0; c < EnumOffCandidateNames.Length; c++)
+                {
+                    for (int i = 0; i < names.Length; i++)
+                    {
+                        if (string.Equals(names[i], EnumOffCandidateNames[c], StringComparison.OrdinalIgnoreCase))
+                            return Enum.Parse(enumType, names[i]);
+                    }
+                }
+                return Enum.ToObject(enumType, 0);
+            }
+            catch
+            {
+                return null;
+            }
         }
 
 private string InvokeSwitchApplyMethods(object target, Type type)
@@ -206,14 +261,22 @@ private string InvokeSwitchApplyMethods(object target, Type type)
                 try
                 {
                     var method = type.GetMethod(names[i], flags, null, Type.EmptyTypes, null);
+                    object[] invokeArgs = null;
+                    if (method == null)
+                    {
+                        // 兜底支持单 bool 参数方法（如 SetMosaic(false)）
+                        method = type.GetMethod(names[i], flags, null, new[] { typeof(bool) }, null);
+                        if (method != null) invokeArgs = new object[] { false };
+                    }
+
                     if (method == null)
                     {
                         result.Append(names[i]).Append("=无此方法 ");
                         continue;
                     }
 
-                    var returned = method.Invoke(target, null);
-                    result.Append(names[i]).Append("()=OK");
+                    var returned = method.Invoke(target, invokeArgs);
+                    result.Append(names[i]).Append(invokeArgs == null ? "()=OK" : "(false)=OK");
                     if (returned != null) result.Append('(').Append(returned).Append(')');
                     result.Append(' ');
                 }
@@ -232,7 +295,7 @@ private static Renderer TryGetTargetRenderer(object target, Type type)
             {
                 const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
                 var getter = type.GetMethod("GetTargetRenderer", flags, null, Type.EmptyTypes, null);
-                var renderer = getter != null ? getter.Invoke(target, null) as Renderer : null;
+                var renderer = getter != null ? RuntimeInterop.AsRenderer(getter.Invoke(target, null)) : null;
                 if (renderer != null) return renderer;
 
                 var behaviour = RuntimeInterop.AsMonoBehaviour(target);
@@ -265,18 +328,8 @@ private static Renderer TryGetTargetRenderer(object target, Type type)
         /// </summary>
         private object[] GetSwitchInstances(Type type)
         {
-            bool refresh = _switchDirty ||
-                           _switchInstancesRefreshedAt < 0f ||
-                           Time.time - _switchInstancesRefreshedAt >= SwitchInstanceRefreshSeconds;
-
-            if (!refresh && _switchInstanceCache.TryGetValue(type, out var cached))
+            if (_switchInstanceCache.TryGetValue(type, out var cached))
                 return cached;
-
-            if (refresh)
-            {
-                _switchInstanceCache.Clear();
-                _switchInstancesRefreshedAt = Time.time;
-            }
 
             object[] result = null;
             try

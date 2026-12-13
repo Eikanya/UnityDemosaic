@@ -97,6 +97,17 @@ namespace DemosaicPlugin
                 mat.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
                 mat.SetColor("_BaseColor", Color.clear);
             }
+            else if (shaderName.Contains("HDRP") || shaderName.Contains("HD Render Pipeline"))
+            {
+                // HDRP/Lit：透明表面属性为 _SurfaceType / _BlendMode / _BaseColor，不识别 Built-in 的 _Mode
+                mat.SetFloat("_SurfaceType", 1f);
+                mat.SetFloat("_BlendMode", 0f);
+                mat.SetInt("_SrcBlend", (int)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                mat.SetInt("_DstBlend", (int)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+                mat.SetInt("_ZWrite", 0);
+                mat.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+                mat.SetColor("_BaseColor", Color.clear);
+            }
             else if (shaderName == "Sprites/Default")
             {
                 // Sprites/Default 不支持 _Mode/_Surface，直接把颜色 alpha 设为 0
@@ -112,7 +123,7 @@ namespace DemosaicPlugin
             }
             else
             {
-                // Standard / Standard (Specular setup) / HDRP
+                // Standard / Standard (Specular setup)
                 mat.SetFloat("_Mode", 3f);
                 mat.SetInt("_SrcBlend", (int)UnityEngine.Rendering.BlendMode.SrcAlpha);
                 mat.SetInt("_DstBlend", (int)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);

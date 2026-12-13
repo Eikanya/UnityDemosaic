@@ -53,8 +53,9 @@ namespace DemosaicPlugin
         private readonly Dictionary<int, Verdict> _nameCache = new Dictionary<int, Verdict>();
         private readonly Dictionary<int, Verdict> _parentChainCache = new Dictionary<int, Verdict>();
 
-        // 同一 Renderer 在一次判定里会被读多次材质数组，而 IL2CPP 每次读取都要做一次 interop 拷贝
+        // 同一帧内同一 Renderer 会被读多次材质数组，而 IL2CPP 每次读取都要做一次 interop 拷贝
         private int _materialsMemoId = -1;
+        private int _materialsMemoFrame = -1;
         private Material[] _materialsMemo;
 
         public MosaicDetector(DemosaicSettings settings, ManualLogSource log)
@@ -74,15 +75,28 @@ namespace DemosaicPlugin
             _parentChainCache.Clear();
             _materialsMemo = null;
             _materialsMemoId = -1;
+            _materialsMemoFrame = -1;
+        }
+
+        /// <summary>材质被修改或重新赋值后主动使单元素缓存失效，避免同帧读到旧数组。</summary>
+        public void InvalidateRendererMemo(int rendererId)
+        {
+            if (_materialsMemoId == rendererId)
+            {
+                _materialsMemo = null;
+                _materialsMemoId = -1;
+                _materialsMemoFrame = -1;
+            }
         }
 
         private const int MaterialCacheLimit = 8192;
         private const int ShaderCacheLimit = 1024;
+        private const int NameCacheLimit = 16384;
 
         /// <summary>
         /// 缓存规模超限时整片清理。长时间不切场景时缓存会持续膨胀，而且同场景内卸载资源后
         /// 实例 ID 可能被复用，旧结论会张冠李戴；这里用"超过阈值才清"的折中，正常规模不会触发。
-        /// 由引擎在每轮完整扫描结束后调用（判断成本只有两次 Count）。
+        /// 由引擎在每轮完整扫描结束后调用（判断成本只有几次 Count）。
         /// </summary>
         public void TrimCachesIfOversized()
         {
@@ -92,6 +106,7 @@ namespace DemosaicPlugin
                 _dormantRetryAt.Clear();
                 _materialsMemo = null;
                 _materialsMemoId = -1;
+                _materialsMemoFrame = -1;
             }
 
             if (_shaderNameCache.Count > ShaderCacheLimit)
@@ -99,6 +114,12 @@ namespace DemosaicPlugin
 
             if (_shaderProbeCache.Count > ShaderCacheLimit)
                 _shaderProbeCache.Clear();
+
+            if (_nameCache.Count > NameCacheLimit)
+                _nameCache.Clear();
+
+            if (_parentChainCache.Count > NameCacheLimit)
+                _parentChainCache.Clear();
         }
 
         /// <summary>完整材质检测（材质名 + Shader名 + Shader属性值 + 纹理名），结论缓存。</summary>
@@ -189,16 +210,18 @@ namespace DemosaicPlugin
             return false;
         }
 
-        /// <summary>取 Renderer 的材质数组，同一 Renderer 连续判定只读一次（IL2CPP 每次读取都要 interop 拷贝）。</summary>
+        /// <summary>取 Renderer 的材质数组，同一帧内同一 Renderer 连续判定只读一次（IL2CPP 每次读取都要 interop 拷贝）。</summary>
         private Material[] GetMaterials(Renderer renderer)
         {
             if (renderer == null) return null;
 
             int id = renderer.GetInstanceID();
-            if (id != _materialsMemoId || _materialsMemo == null)
+            int frame = Time.frameCount;
+            if (id != _materialsMemoId || frame != _materialsMemoFrame || _materialsMemo == null)
             {
                 _materialsMemo = RuntimeInterop.GetSharedMaterials(renderer);
                 _materialsMemoId = id;
+                _materialsMemoFrame = frame;
             }
             return _materialsMemo;
         }

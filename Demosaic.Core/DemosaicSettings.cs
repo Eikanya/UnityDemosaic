@@ -110,82 +110,179 @@ namespace DemosaicPlugin
         public static DemosaicSettings Bind(ConfigFile config, ManualLogSource log)
         {
             var settings = new DemosaicSettings(config, log);
-            settings.BindAll();
-            settings.ImportLegacyValues();
+            // 必须在 BindAll() 之前快照磁盘上的旧配置，并暂时关闭 SaveOnConfigSet，
+            // 避免 50+ 次 Bind() 触发 50+ 次同步落盘 I/O 以及提前写出新键短路迁移。
+            var legacySnapshot = settings.ReadLegacySnapshot();
+            bool prevSaveOnConfigSet = config.SaveOnConfigSet;
+            config.SaveOnConfigSet = false;
+            try
+            {
+                settings.BindAll();
+                settings.ImportLegacyValues(legacySnapshot);
+            }
+            finally
+            {
+                config.SaveOnConfigSet = prevSaveOnConfigSet;
+            }
+
+            try
+            {
+                config.Save();
+            }
+            catch (Exception ex)
+            {
+                log?.LogWarning($"保存配置文件失败（将继续使用内存配置）: {ex.Message}");
+            }
+
             settings.RefreshKeywords();
             return settings;
         }
 
+        private static ConfigDescription Desc(string description, AcceptableValueBase acceptableValues = null)
+        {
+            return new ConfigDescription(description, acceptableValues);
+        }
+
         private void BindAll()
         {
-            EnablePlugin = _config.Bind(SectionGeneral, "EnablePlugin", true, "是否启用插件。");
+            // ── 通用设置 ──
+            EnablePlugin = _config.Bind(SectionGeneral, "EnablePlugin", true,
+                Desc("总开关：是否启用去马赛克插件。支持运行中改配置热开关。"));
             RemoveModeEntry = _config.Bind(SectionGeneral, "RemoveMode", RemoveMode.Smart,
-                "去码模式：Smart=仅替换马赛克材质槽（默认），Transparent=全材质透明，Disable=禁用对象，Destroy=销毁对象。");
-            ManualScanKey = _config.Bind(SectionGeneral, "ManualScanKey", KeyCode.F10, "手动重扫全场景热键。");
-            ExportSceneKey = _config.Bind(SectionGeneral, "ExportSceneKey", KeyCode.F11, "导出场景 Renderer 列表到日志热键。");
-            IncludeInactiveObjects = _config.Bind(SectionGeneral, "IncludeInactiveObjects", true, "扫描时包含未激活对象。");
-            DetectParentObjectNames = _config.Bind(SectionGeneral, "DetectParentObjectNames", true, "检查父节点名称是否含马赛克关键词。");
-            LogProcessedObjects = _config.Bind(SectionGeneral, "LogProcessedObjects", false, "逐条打印每个被处理对象的日志。");
+                Desc("去码模式（推荐 Smart）：Smart=仅替换马赛克材质槽并保留本体，Transparent=整对象透明，Disable=隐藏对象，Destroy=销毁对象（可能引发报错）。"));
+            ManualScanKey = _config.Bind(SectionGeneral, "ManualScanKey", KeyCode.F10,
+                Desc("手动触发全场景重扫的热键（画面出现漏码时按一次）。若与其他插件冲突可改为其他 KeyCode 或 None 禁用。"));
+            ExportSceneKey = _config.Bind(SectionGeneral, "ExportSceneKey", KeyCode.F11,
+                Desc("导出当前场景全部 Renderer/Material/Shader/Mesh 列表到 LogOutput.log，用于排查未知马赛克关键词。"));
+            IncludeInactiveObjects = _config.Bind(SectionGeneral, "IncludeInactiveObjects", true,
+                Desc("全场景扫描时是否包含未激活对象（建议保持 true，以便提前处理隐藏的马赛克物件）。"));
+            DetectParentObjectNames = _config.Bind(SectionGeneral, "DetectParentObjectNames", true,
+                Desc("是否沿父节点链向上检查名称关键词（适配马赛克挂在父节点命名下的游戏）。"));
+            LogProcessedObjects = _config.Bind(SectionGeneral, "LogProcessedObjects", false,
+                Desc("是否逐条打印每个被处理的对象日志（排障时临时打开，平时关闭以保持日志清爽）。"));
 
-            PeriodicScanInterval = _config.Bind(SectionScan, "PeriodicScanInterval", 10f, "全场景重扫间隔（秒，0=禁用）。");
-            WatchlistRecheckInterval = _config.Bind(SectionScan, "WatchlistRecheckInterval", 2f, "监视列表复核间隔（秒，0=禁用）。");
-            SceneLoadScanDelay = _config.Bind(SectionScan, "SceneLoadScanDelay", 1.5f, "场景加载后首次扫描延迟（秒）。");
-            ScanBatchSize = _config.Bind(SectionScan, "ScanBatchSize", 500, "单帧最多扫描对象数。");
-            ScanTimeBudgetMs = _config.Bind(SectionScan, "ScanTimeBudgetMs", 2f, "单帧扫描耗时上限（毫秒）。");
-            ReverifyProcessedRenderers = _config.Bind(SectionScan, "ReverifyProcessedRenderers", true, "周期扫描时复核已处理过的 Renderer。");
+            // ── 扫描与性能设置 ──
+            PeriodicScanInterval = _config.Bind(SectionScan, "PeriodicScanInterval", 10f,
+                Desc("全场景周期重扫间隔（秒）。0=关闭周期全扫（仅靠切场景扫描+激活拦截+监视列表，最省 CPU，适合大场景或低配机）。",
+                    new AcceptableValueRange<float>(0f, 120f)));
+            WatchlistRecheckInterval = _config.Bind(SectionScan, "WatchlistRecheckInterval", 2f,
+                Desc("监视列表复核间隔（秒，0=禁用）。仅复查曾命中马赛克或带休眠属性的极少数对象，开销极低，用于防止马赛克复发。",
+                    new AcceptableValueRange<float>(0f, 30f)));
+            SceneLoadScanDelay = _config.Bind(SectionScan, "SceneLoadScanDelay", 1.5f,
+                Desc("切换场景后首次全量扫描的延迟时间（秒），给游戏留出动态生成角色的缓冲期。",
+                    new AcceptableValueRange<float>(0f, 15f)));
+            ScanBatchSize = _config.Bind(SectionScan, "ScanBatchSize", 500,
+                Desc("分帧扫描时单帧最多处理的 Renderer 数量（与单帧耗时预算共同限制卡顿）。",
+                    new AcceptableValueRange<int>(50, 5000)));
+            ScanTimeBudgetMs = _config.Bind(SectionScan, "ScanTimeBudgetMs", 2f,
+                Desc("分帧扫描单帧耗时上限（毫秒），默认 2ms 几乎不影响帧率；若追求更快扫完可适当调大至 4~6。",
+                    new AcceptableValueRange<float>(0.5f, 16f)));
+            ReverifyProcessedRenderers = _config.Bind(SectionScan, "ReverifyProcessedRenderers", true,
+                Desc("周期扫描时是否复核已处理过的 Renderer，防止游戏把材质重新切回马赛克。"));
 
-            ObjectNameKeywords = _config.Bind(SectionDetection, "ObjectNameKeywords", "mosaic,censored,pixelated,mozic,mazic,mozaic,moza", "对象名关键词（逗号分隔）。");
-            MaterialNameKeywords = _config.Bind(SectionDetection, "MaterialNameKeywords", "mosaic,censored,pixel,mozic,mazic,moza", "材质名关键词（逗号分隔）。");
-            ShaderNameKeywords = _config.Bind(SectionDetection, "ShaderNameKeywords", "mosaic,pixelate,censor,moza,mozic,mazic,mozaic", "Shader 名关键词（逗号分隔）。");
-            MeshNameKeywords = _config.Bind(SectionDetection, "MeshNameKeywords", "censor,mosaic,moza,mozic,mazic,mozaic", "网格名关键词（逗号分隔）。");
-            TextureKeywords = _config.Bind(SectionDetection, "TextureKeywords", "mosaic", "纹理名关键词（逗号分隔）。");
-            ComponentNameKeywords = _config.Bind(SectionDetection, "ComponentNameKeywords", "", "组件名关键词（逗号分隔）。");
-            ShaderPropertyKeywords = _config.Bind(SectionDetection, "ShaderPropertyKeywords", "_PixelSize,_BlockSize,_MosaicFactor", "Shader 数值属性名关键词（逗号分隔）。");
-            ShaderPropertyValueThreshold = _config.Bind(SectionDetection, ShaderPropertyThresholdKey, 0f, "Shader 数值属性判定生效的阈值（大于此值才判定为有码）。");
-            ExclusionKeywords = _config.Bind(SectionDetection, "ExclusionKeywords", "", "白名单排除词（逗号分隔，命中则跳过）。");
+            // ── 检测关键词设置（逗号分隔，不区分大小写，子串匹配） ──
+            ObjectNameKeywords = _config.Bind(SectionDetection, "ObjectNameKeywords",
+                "mosaic,censor,censored,pixelate,pixelated,mozic,mazic,mozaic,mozaik,moza",
+                Desc("GameObject 对象名关键词（逗号分隔，子串匹配）。注意避免填入过短的通用词导致误伤角色本体。"));
+            MaterialNameKeywords = _config.Bind(SectionDetection, "MaterialNameKeywords",
+                "mosaic,censor,censored,pixelate,pixelated,mozic,mazic,mozaic,mozaik,moza",
+                Desc("材质名关键词（逗号分隔）。已避开宽泛的 pixel，防止误伤像素风/PixelLit/PixelFont 等正常材质。"));
+            ShaderNameKeywords = _config.Bind(SectionDetection, "ShaderNameKeywords",
+                "mosaic,pixelate,pixelated,censor,moza,mozic,mazic,mozaic,mozaik",
+                Desc("Shader 名关键词（逗号分隔）。注意：不要将 LIDPatched 等同时渲染本体的 Shader 填入此处，此类应交由下方组件开关/材质修复处理。"));
+            MeshNameKeywords = _config.Bind(SectionDetection, "MeshNameKeywords",
+                "censor,censored,mosaic,pixelate,pixelated,moza,mozic,mazic,mozaic,mozaik",
+                Desc("网格（Mesh）名关键词（逗号分隔）。Smart 模式下仅网格名命中不会触发整对象全透明回退，以防误伤。"));
+            TextureKeywords = _config.Bind(SectionDetection, "TextureKeywords",
+                "mosaic,censor,censored,mozaic",
+                Desc("材质引用纹理（Texture）名关键词（逗号分隔），需开启 EnableTextureDetection 生效。"));
+            ComponentNameKeywords = _config.Bind(SectionDetection, "ComponentNameKeywords", "",
+                Desc("挂载组件类型名关键词（逗号分隔，默认留空以节省开销）。仅当马赛克无名称/材质特征但挂有专属脚本时填写。"));
+            ShaderPropertyKeywords = _config.Bind(SectionDetection, "ShaderPropertyKeywords",
+                "_PixelSize,_BlockSize,_MosaicFactor,_MosaicSize,_MosaicScale,_MosaicStrength,_MosaicIntensity,_MosaicAmount",
+                Desc("Shader 数值属性名关键词（逗号分隔）。只有属性值大于 ShaderPropertyValueThreshold 时才判定为激活态马赛克。"));
+            ShaderPropertyValueThreshold = _config.Bind(SectionDetection, ShaderPropertyThresholdKey, 0f,
+                Desc("Shader 数值属性判定为有码的阈值（> 此值才生效；<= 此值视为休眠态并加入监视列表）。",
+                    new AcceptableValueRange<float>(0f, 100f)));
+            ExclusionKeywords = _config.Bind(SectionDetection, "ExclusionKeywords", "",
+                Desc("白名单排除词（逗号分隔）。对象名或父节点名命中此处将直接跳过，用于修复个别游戏的误伤。"));
 #if DEMOSAIC_IL2CPP
-            EnableTextureDetection = _config.Bind(SectionDetection, "EnableTextureDetection", false, "启用纹理名检测（IL2CPP 下默认关闭）。");
+            EnableTextureDetection = _config.Bind(SectionDetection, "EnableTextureDetection", false,
+                Desc("是否启用纹理名检测（IL2CPP 下遍历纹理属性有一定 interop 开销，默认关闭；常规维度漏码时再开启）。"));
 #else
-            EnableTextureDetection = _config.Bind(SectionDetection, "EnableTextureDetection", true, "启用纹理名检测。");
+            EnableTextureDetection = _config.Bind(SectionDetection, "EnableTextureDetection", true,
+                Desc("是否启用纹理名检测。"));
 #endif
 
-            DisableMethods = _config.Bind(SectionAdvanced, "DisableMethods", false, "按方法名拦截马赛克相关函数。");
-            MethodDisableKeywords = _config.Bind(SectionAdvanced, "MethodDisableKeywords", "mosaic,censor,moza", "要拦截的方法名关键词（逗号分隔）。");
-            MethodExcludeKeywords = _config.Bind(SectionAdvanced, "MethodExcludeKeywords",
-                "remove,destroy,clear,disable,hide,off,delete,undo,stop,cancel", "方法拦截排除词（逗号分隔）。");
-            MethodPatchTargetAssemblies = _config.Bind(SectionAdvanced, "MethodPatchTargetAssemblies", "Assembly-CSharp", "方法拦截扫描的程序集名（逗号分隔）。");
-            EnableCameraEffectDetection = _config.Bind(SectionAdvanced, "EnableCameraEffectDetection", true, "禁用相机上的马赛克后处理组件。");
-            CameraEffectKeywords = _config.Bind(SectionAdvanced, "CameraEffectKeywords", "mosaic,censor,pixelat,moza,mozic,mazic", "相机后处理组件名关键词（逗号分隔）。");
-            EnableDecalDetection = _config.Bind(SectionAdvanced, "EnableDecalDetection", true, "禁用命中马赛克材质的 Projector / DecalProjector。");
-            EnableMaterialSetterHook = _config.Bind(SectionAdvanced, "EnableMaterialSetterHook", true, "监听 Renderer 材质赋值事件。");
+            // ── 高级与特殊马赛克系统设置 ──
+            EnableCameraEffectDetection = _config.Bind(SectionAdvanced, "EnableCameraEffectDetection", true,
+                Desc("启用相机后处理马赛克检测：自动禁用挂在 Camera 上的后处理脚本，以及 URP 全屏 ScriptableRendererFeature。"));
+            CameraEffectKeywords = _config.Bind(SectionAdvanced, "CameraEffectKeywords",
+                "mosaic,censor,pixelat,moza,mozic,mazic,mozaic,mozaik",
+                Desc("相机后处理组件及 URP ScriptableRendererFeature 的名称/类型关键词（逗号分隔）。"));
+            EnableDecalDetection = _config.Bind(SectionAdvanced, "EnableDecalDetection", true,
+                Desc("禁用材质命中马赛克规则的 Built-in Projector 与 URP DecalProjector 贴花。"));
+            EnableMaterialSetterHook = _config.Bind(SectionAdvanced, "EnableMaterialSetterHook", true,
+                Desc("实时拦截 Renderer 材质赋值事件（仅 Mono 生效；IL2CPP 下因运行时递归限制会自动跳过并由监视列表兜底）。"));
 
-            EnableMosaicSwitchOff = _config.Bind(SectionAdvanced, "EnableMosaicSwitchOff", true, "关闭挂载在组件字段上的马赛克开关（保留模型本身）。");
-            MosaicSwitchComponentTypes = _config.Bind(SectionAdvanced, "MosaicSwitchComponentTypes", "LIDPenetrator", "马赛克开关组件类型名关键词（逗号分隔）。");
+            DisableMethods = _config.Bind(SectionAdvanced, "DisableMethods", false,
+                Desc("【慎用/需重启】按方法名 Harmony 拦截马赛克相关函数。可能误伤游戏逻辑，仅在常规去码全部失效时开启。"));
+            MethodDisableKeywords = _config.Bind(SectionAdvanced, "MethodDisableKeywords", "mosaic,censor,moza",
+                Desc("【需重启】方法名拦截关键词（逗号分隔），仅拦截返回 void 的方法。"));
+            MethodExcludeKeywords = _config.Bind(SectionAdvanced, "MethodExcludeKeywords",
+                "remove,destroy,clear,disable,hide,off,delete,undo,stop,cancel",
+                Desc("【需重启】方法拦截排除词（逗号分隔），避免误拦游戏自带的去码/清理方法。"));
+            MethodPatchTargetAssemblies = _config.Bind(SectionAdvanced, "MethodPatchTargetAssemblies", "Assembly-CSharp",
+                Desc("【需重启】方法拦截扫描的目标程序集名（逗号分隔，如 Assembly-CSharp,LightIDSystem）。"));
+
+            EnableMosaicSwitchOff = _config.Bind(SectionAdvanced, "EnableMosaicSwitchOff", true,
+                Desc("关闭组件字段型马赛克开关（如 LightID/LIDPenetrator）：仅修改字段值而不替换材质槽，避免把本体一起隐藏。"));
+            MosaicSwitchComponentTypes = _config.Bind(SectionAdvanced, "MosaicSwitchComponentTypes", "LIDPenetrator",
+                Desc("马赛克开关组件类型名关键词（逗号分隔）。未在当前游戏找到该类时，前 30 秒后会自动停止扫描，零常驻开销。"));
             MosaicSwitchFieldKeywords = _config.Bind(SectionAdvanced, "MosaicSwitchFieldKeywords",
-                "enableMosaic,mosaicRatio,mosaicMinPx,mosaicColor", "组件上要归零的马赛克字段名关键词（逗号分隔）。");
+                "enableMosaic,useMosaic,showMosaic,isMosaic,mosaicEnable,mosaicMode,mosaicRatio,mosaicMinPx,mosaicColor,enableCensor,censorEnable",
+                Desc("组件上要归零/关闭的字段或属性名关键词（逗号分隔，支持 bool/float/int/Color/Enum）。"));
             MosaicSwitchApplyMethods = _config.Bind(SectionAdvanced, "MosaicSwitchApplyMethods",
-                "ApplyToMaterial,ApplyToMaterials", "修改组件字段后调用的无参同步方法名（逗号分隔）。");
-            MosaicSwitchColorAlpha = _config.Bind(SectionAdvanced, "MosaicSwitchColorAlpha", 0f, "马赛克颜色属性的目标 Alpha 值。");
-            MosaicSwitchRecheckInterval = _config.Bind(SectionAdvanced, "MosaicSwitchRecheckInterval", 1f, "组件与材质马赛克开关复查间隔（秒，0=禁用）。");
-            ExportSwitchKey = _config.Bind(SectionAdvanced, "ExportSwitchKey", KeyCode.F9, "导出马赛克开关组件详情到日志热键。");
-            ScanCandidatesKey = _config.Bind(SectionAdvanced, "ScanCandidatesKey", KeyCode.F8, "扫描并导出场景可疑马赛克物件到日志热键。");
-            MosaicGateMemberKeywords = _config.Bind(SectionAdvanced, "MosaicGateMemberKeywords",
-                "UpdateMosaicVisibility,mosaicRenderers,mosaicScanned,overrideShaderParameters", "F8 诊断扫描门控组件的成员名关键词（逗号分隔）。");
-            EnableMaterialMosaicOff = _config.Bind(SectionAdvanced, "EnableMaterialMosaicOff", true, "归零材质上的马赛克属性并禁用马赛克 Shader Pass（如 LID_MOSAIC）。");
-            MosaicMaterialPropertyKeywords = _config.Bind(SectionAdvanced, "MosaicMaterialPropertyKeywords", "mosaic", "材质上要归零的马赛克属性/Pass 名关键词（逗号分隔）。");
-            MosaicMaterialShaderKeywords = _config.Bind(SectionAdvanced, "MosaicMaterialShaderKeywords", "", "限定仅处理 Shader 名含此关键词的材质（留空=不限制）。");
-            MosaicForceRepatch = _config.Bind(SectionAdvanced, "MosaicForceRepatch", false, "修改组件开关后重启一次组件（实验项，默认关）。");
-            EnableMosaicKeywordOff = _config.Bind(SectionAdvanced, "EnableMosaicKeywordOff", true, "同时关闭材质与全局的马赛克 Shader Keyword。");
+                "ApplyToMaterial,ApplyToMaterials,ApplyMosaic,UpdateMosaic,RefreshMosaic",
+                Desc("修改组件开关后尝试调用的同步方法名（逗号分隔，支持无参方法及单 bool 参数方法）。"));
+            MosaicSwitchColorAlpha = _config.Bind(SectionAdvanced, "MosaicSwitchColorAlpha", 0f,
+                Desc("组件/材质马赛克颜色属性的目标 Alpha 值（通常为 0 完全透明）。",
+                    new AcceptableValueRange<float>(0f, 1f)));
+            MosaicSwitchRecheckInterval = _config.Bind(SectionAdvanced, "MosaicSwitchRecheckInterval", 1f,
+                Desc("组件开关与材质属性修复的复查间隔（秒，0=禁用），用于压回游戏重新写入的马赛克参数。",
+                    new AcceptableValueRange<float>(0f, 30f)));
+            MosaicForceRepatch = _config.Bind(SectionAdvanced, "MosaicForceRepatch", false,
+                Desc("【实验项】修改组件开关后短暂禁用再启用一次该组件，迫使某些缓存型组件重新推送材质。"));
+
+            EnableMaterialMosaicOff = _config.Bind(SectionAdvanced, "EnableMaterialMosaicOff", true,
+                Desc("原地归零材质上的马赛克数值属性、关闭马赛克关键字，并针对命中马赛克 Pass/LID 的材质禁用对应 Pass。"));
+            MosaicMaterialPropertyKeywords = _config.Bind(SectionAdvanced, "MosaicMaterialPropertyKeywords",
+                "mosaic,censor,pixelate",
+                Desc("材质上要归零的属性名与要禁用的 Pass 名关键词（逗号分隔）。"));
+            MosaicMaterialShaderKeywords = _config.Bind(SectionAdvanced, "MosaicMaterialShaderKeywords", "",
+                Desc("限定材质属性修复仅作用于 Shader 名含此关键词的材质（留空=不限制所有 Shader）。"));
+            EnableMosaicKeywordOff = _config.Bind(SectionAdvanced, "EnableMosaicKeywordOff", true,
+                Desc("在归零材质马赛克属性时，同步关闭对应的局部与全局 Shader Keyword。"));
+
             EnableStaticMosaicOff = _config.Bind(SectionAdvanced, "EnableStaticMosaicOff", true,
-                "关闭整局共用的静态马赛克系统（URP 全屏 Pass 型马赛克，如 RosyutsuH.GenitalMosaic）。");
+                Desc("关闭整局共用的静态马赛克系统（如 URP 全屏 RenderGraph Pass 型：RosyutsuH.GenitalMosaic）。"));
             StaticMosaicTypeNames = _config.Bind(SectionAdvanced, "StaticMosaicTypeNames", "RosyutsuH.GenitalMosaic",
-                "静态马赛克系统的类型全名（逗号分隔）。");
+                Desc("静态马赛克系统的类型全名（逗号分隔）。当前游戏不含该类时前 30 秒后停止轮询，零常驻开销。"));
             StaticMosaicSwitchMembers = _config.Bind(SectionAdvanced, "StaticMosaicSwitchMembers", "Enabled",
-                "静态类型上要强制置 false 的 bool 成员名（逗号分隔）。");
+                Desc("静态类上要强制置为 false 的静态 bool 属性/字段名（逗号分隔）。"));
             StaticMosaicBlockMethods = _config.Bind(SectionAdvanced, "StaticMosaicBlockMethods", "OnBeginCamera",
-                "要整段跳过的静态方法名（逗号分隔，典型为每相机回调）。");
+                Desc("静态类上要整段跳过（Harmony Prefix 拦截）的静态方法名（逗号分隔，典型为每相机渲染回调）。"));
             StaticMosaicRecheckInterval = _config.Bind(SectionAdvanced, "StaticMosaicRecheckInterval", 1f,
-                "静态马赛克系统复查间隔（秒，0=禁用）。开关会被游戏切场景时写回 true，靠它压回去。");
+                Desc("静态马赛克开关复查间隔（秒，0=禁用），用于压回游戏切场景时重新打开的静态总开关。",
+                    new AcceptableValueRange<float>(0f, 30f)));
+
+            ScanCandidatesKey = _config.Bind(SectionAdvanced, "ScanCandidatesKey", KeyCode.F8,
+                Desc("诊断热键：扫描并导出场景中所有可疑马赛克资产/Shader/UI/门控组件到日志（用于排查新游戏）。"));
+            ExportSwitchKey = _config.Bind(SectionAdvanced, "ExportSwitchKey", KeyCode.F9,
+                Desc("诊断热键：导出已命中开关组件的全部字段/属性现值及目标材质到日志。"));
+            MosaicGateMemberKeywords = _config.Bind(SectionAdvanced, "MosaicGateMemberKeywords",
+                "UpdateMosaicVisibility,mosaicRenderers,mosaicScanned,overrideShaderParameters",
+                Desc("F8 诊断扫描定位马赛克门控脚本时匹配的成员名关键词（逗号分隔）。"));
         }
 
         public void RefreshKeywords()
@@ -231,15 +328,26 @@ namespace DemosaicPlugin
         /// 旧节会留在文件里（BepInEx 保存时不删未知小节），但**只在对应新键尚未写入文件时才迁移**，
         /// 因此不会覆盖用户对新键的后续修改；想彻底清理旧节需手工删除。
         /// </summary>
-        private void ImportLegacyValues()
+        private Dictionary<string, string> ReadLegacySnapshot()
         {
             try
             {
                 string path = _config.ConfigFilePath;
-                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return null;
+                return ReadIni(path);
+            }
+            catch (Exception ex)
+            {
+                _log?.LogDebug($"读取旧配置快照失败: {ex.Message}");
+                return null;
+            }
+        }
 
-                var legacy = ReadIni(path);
-                if (legacy.Count == 0) return;
+        private void ImportLegacyValues(Dictionary<string, string> legacy)
+        {
+            try
+            {
+                if (legacy == null || legacy.Count == 0) return;
 
                 int migrated = 0;
                 migrated += Migrate(legacy, EnablePlugin, "1. 通用|EnablePlugin", "General|Enable");
@@ -275,7 +383,6 @@ namespace DemosaicPlugin
                 if (migrated > 0)
                 {
                     _log?.LogInfo($"已从旧版配置迁移 {migrated} 个设置项（旧节保留在文件里但已不再生效，可手工删除）。");
-                    _config.Save();
                 }
             }
             catch (Exception ex)

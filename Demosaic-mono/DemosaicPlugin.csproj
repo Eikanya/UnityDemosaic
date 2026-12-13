@@ -3,6 +3,7 @@
   <!-- 通用属性（框架/语言版本/版本号/NoWarn）见仓库根目录的 Directory.Build.props -->
 
   <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
     <AssemblyName>demosaic-mono</AssemblyName>
   </PropertyGroup>
 

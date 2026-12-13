@@ -39,6 +39,7 @@ namespace DemosaicPlugin
         }
 
         private readonly List<StaticSystemState> _staticStates = new List<StaticSystemState>();
+        private readonly HashSet<MethodInfo> _patchedStaticMethods = new HashSet<MethodInfo>();
         private bool _staticResolved;
         private int _staticAttempts;
         private bool _staticWarned;
@@ -46,9 +47,18 @@ namespace DemosaicPlugin
         private float _staticTimer;
         private Harmony _harmony;
 
-        /// <summary>配置变动后重新解析（成员白名单可能整个换了）。</summary>
+        /// <summary>配置变动后重新解析（成员白名单可能整个换了），并卸载旧的静态方法补丁避免残留或叠加。</summary>
         private void ResetStaticSystemCache()
         {
+            if (_harmony != null && _patchedStaticMethods.Count > 0)
+            {
+                foreach (var method in _patchedStaticMethods)
+                {
+                    try { _harmony.Unpatch(method, HarmonyPatchType.Prefix, _harmony.Id); }
+                    catch (Exception) { }
+                }
+            }
+            _patchedStaticMethods.Clear();
             _staticStates.Clear();
             _staticResolved = false;
             _staticAttempts = 0;
@@ -92,14 +102,21 @@ namespace DemosaicPlugin
 
             if (_staticStates.Count == 0)
             {
-                _staticRetryAt = Time.time + 5f;
-                // 程序集按需加载需要几轮，但一直找不到多半是类型名写错了 —— 让它在默认日志级别可见
                 _staticAttempts++;
-                if (_staticAttempts >= 6 && !_staticWarned)
+                if (_staticAttempts >= 6)
                 {
-                    _staticWarned = true;
-                    _log.LogWarning($"仍未找到静态马赛克系统类型 [{string.Join(",", typeNames)}]，" +
-                                    "请确认 StaticMosaicTypeNames 与游戏程序集里的全名一致；本模块将保持重试。");
+                    // 有限次重试后停止 5 秒轮询，避免在非目标游戏中整局反复扫描 AppDomain；
+                    // 若后续动态加载新程序集，OnAssemblyLoaded 会重新放开检测。
+                    _staticResolved = true;
+                    if (!_staticWarned)
+                    {
+                        _staticWarned = true;
+                        _log.LogDebug($"未找到静态马赛克系统类型 [{string.Join(",", typeNames)}]，已停止定期重试（新程序集加载时会自动再检）。");
+                    }
+                }
+                else
+                {
+                    _staticRetryAt = Time.time + 5f;
                 }
                 return false;
             }
@@ -252,7 +269,8 @@ namespace DemosaicPlugin
 
                     try
                     {
-                        _harmony.Patch(method, prefix: prefix);
+                        if (_patchedStaticMethods.Add(method))
+                            _harmony.Patch(method, prefix: prefix);
                         blocked.Add(method);
                     }
                     catch (Exception ex)

@@ -17,7 +17,9 @@ namespace DemosaicPlugin
     internal static class SceneObjectFinder
     {
         private static readonly Dictionary<Type, MethodInfo> GenericFindCache = new Dictionary<Type, MethodInfo>();
+        private static readonly Dictionary<Type, MethodInfo> LegacyFindInactiveCache = new Dictionary<Type, MethodInfo>();
         private static MethodInfo _genericFindDefinition;
+        private static MethodInfo _legacyFindInactiveDefinition;
         private static object _includeInactive;
         private static object _excludeInactive;
         private static object _sortNone;
@@ -76,6 +78,33 @@ namespace DemosaicPlugin
                 }
             }
 
+            if (!usedFastPath && _legacyFindInactiveDefinition != null)
+            {
+                MethodInfo closedLegacy = null;
+                lock (LegacyFindInactiveCache)
+                {
+                    if (!LegacyFindInactiveCache.TryGetValue(typeof(T), out closedLegacy))
+                    {
+                        try { closedLegacy = _legacyFindInactiveDefinition.MakeGenericMethod(typeof(T)); }
+                        catch { closedLegacy = null; }
+                        LegacyFindInactiveCache[typeof(T)] = closedLegacy;
+                    }
+                }
+
+                if (closedLegacy != null)
+                {
+                    try
+                    {
+                        raw = closedLegacy.Invoke(null, new object[] { includeInactive });
+                        usedFastPath = true;
+                    }
+                    catch
+                    {
+                        _legacyFindInactiveDefinition = null;
+                    }
+                }
+            }
+
             if (!usedFastPath)
                 raw = Object.FindObjectsOfType<T>();
 
@@ -118,6 +147,15 @@ namespace DemosaicPlugin
             _initialized = true;
 
             var objectType = typeof(Object);
+            var methods = objectType.GetMethods(BindingFlags.Public | BindingFlags.Static);
+
+            // Unity 2020.1+ 回退路径：Object.FindObjectsOfType<T>(bool includeInactive)
+            _legacyFindInactiveDefinition = methods
+                .Where(method => method.Name == "FindObjectsOfType" &&
+                                 method.IsGenericMethodDefinition &&
+                                 method.GetParameters().Length == 1)
+                .FirstOrDefault(method => method.GetParameters()[0].ParameterType == typeof(bool));
+
             var inactiveType = objectType.Assembly.GetType("UnityEngine.FindObjectsInactive");
             var sortModeType = objectType.Assembly.GetType("UnityEngine.FindObjectsSortMode");
             if (inactiveType == null || sortModeType == null) return;
@@ -133,7 +171,7 @@ namespace DemosaicPlugin
                 return;
             }
 
-            _genericFindDefinition = objectType.GetMethods(BindingFlags.Public | BindingFlags.Static)
+            _genericFindDefinition = methods
                 .Where(method => method.Name == "FindObjectsByType" &&
                                  method.IsGenericMethodDefinition &&
                                  method.GetParameters().Length == 2)
