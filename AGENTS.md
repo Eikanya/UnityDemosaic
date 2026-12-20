@@ -42,6 +42,12 @@
   前四条路径全部落空（对象/材质/Shader 名无关键词、无材质槽、无 `GetPassName` 可关）。
   关闭点只有两个，**两者都要**：`Enabled = false`（静态总开关）+ Prefix 拦 `OnBeginCamera`
   （Pass 永不入队）。见 `DemosaicEngine.StaticSystem.cs` 与 `StaticMosaic*` 配置。
+  - 同架构变体 `INWATCH`（`InWatch.Rendering.GenitalMosaic`，2026-12）：**无静态 bool 总开关**，
+    `[RuntimeInitializeOnLoadMethod] Install()` 直接挂 `beginContextRendering` + `beginCameraRendering`，
+    `OnBeginCameraRendering` 里 `EnqueuePass(GenitalMosaicPass)`；只靠 Prefix 拦这两个回调即可
+    （默认 `StaticMosaicBlockMethods` 已含 `OnBeginCameraRendering,OnBeginContextRendering`）。
+  - ⚠ INWATCH 另有**贴图层马赛克**：`*_pussy_*` 系列 2048 贴图实为 32×32 像素块放大（64px/块），
+    关 Pass 后仍会看到块状贴图；这类只能替换贴图（重绘/AI 超分），与模型/UV 无关，重新建模无效。
   反查方法：`Assembly-CSharp.dll` 的 `#Strings` 堆搜 `mosaic`，找 `Abstract+Sealed` 的静态类。
   ⚠ 不要把这类静态类塞进 `MosaicSwitchComponentTypes` —— 那条路径只认 MonoBehaviour。
 

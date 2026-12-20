@@ -265,12 +265,12 @@ namespace DemosaicPlugin
                 Desc("在归零材质马赛克属性时，同步关闭对应的局部与全局 Shader Keyword。"));
 
             EnableStaticMosaicOff = _config.Bind(SectionAdvanced, "EnableStaticMosaicOff", true,
-                Desc("关闭整局共用的静态马赛克系统（如 URP 全屏 RenderGraph Pass 型：RosyutsuH.GenitalMosaic）。"));
-            StaticMosaicTypeNames = _config.Bind(SectionAdvanced, "StaticMosaicTypeNames", "RosyutsuH.GenitalMosaic",
+                Desc("关闭整局共用的静态马赛克系统（如 URP 全屏 RenderGraph Pass 型：RosyutsuH.GenitalMosaic、InWatch.Rendering.GenitalMosaic）。"));
+            StaticMosaicTypeNames = _config.Bind(SectionAdvanced, "StaticMosaicTypeNames", "RosyutsuH.GenitalMosaic,InWatch.Rendering.GenitalMosaic",
                 Desc("静态马赛克系统的类型全名（逗号分隔）。当前游戏不含该类时前 30 秒后停止轮询，零常驻开销。"));
             StaticMosaicSwitchMembers = _config.Bind(SectionAdvanced, "StaticMosaicSwitchMembers", "Enabled",
-                Desc("静态类上要强制置为 false 的静态 bool 属性/字段名（逗号分隔）。"));
-            StaticMosaicBlockMethods = _config.Bind(SectionAdvanced, "StaticMosaicBlockMethods", "OnBeginCamera",
+                Desc("静态类上要强制置为 false 的静态 bool 属性/字段名（逗号分隔）。无此成员的实现（如 INWATCH）只靠方法拦截生效。"));
+            StaticMosaicBlockMethods = _config.Bind(SectionAdvanced, "StaticMosaicBlockMethods", "OnBeginCamera,OnBeginCameraRendering,OnBeginContextRendering",
                 Desc("静态类上要整段跳过（Harmony Prefix 拦截）的静态方法名（逗号分隔，典型为每相机渲染回调）。"));
             StaticMosaicRecheckInterval = _config.Bind(SectionAdvanced, "StaticMosaicRecheckInterval", 1f,
                 Desc("静态马赛克开关复查间隔（秒，0=禁用），用于压回游戏切场景时重新打开的静态总开关。",

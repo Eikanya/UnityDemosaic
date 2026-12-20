@@ -13,7 +13,7 @@
 - **Renderer 材质 setter Hook**：实时捕获游戏运行时动态赋值的马赛克材质（零延迟）
 - **动态方法拦截**：按方法名关键词禁用游戏中施加马赛克的函数（高级功能）
 - **组件开关归零**：关闭挂在组件字段上的马赛克开关（如 LightID 的 `LIDPenetrator.enableMosaic`），**不替换材质槽**，适合"马赛克与本体共用同一材质"的游戏
-- **静态马赛克系统关闭**：关闭整局共用一个静态类、在 URP RenderGraph 全屏 Pass 里合成的马赛克（如 `RosyutsuH.GenitalMosaic`），关静态总开关 + 拦每相机回调，**不碰任何 Renderer / 材质**
+- **静态马赛克系统关闭**：关闭整局共用一个静态类、在 URP RenderGraph 全屏 Pass 里合成的马赛克（如 `RosyutsuH.GenitalMosaic`、`InWatch.Rendering.GenitalMosaic`），关静态总开关 + 拦每相机回调，**不碰任何 Renderer / 材质**
 - **材质属性归零与马赛克 Pass 精准禁用**：自动归零材质上的马赛克属性、关闭马赛克 Shader Keyword，并枚举材质内所有渲染通道（Pass），**精准关闭命名的马赛克 Pass（如 `LID_MOSAIC`）及配套抓屏 `GrabPass`（`""`）**，完美保留同材质前序 Pass 的器官渲染与顶点形变
 - **白名单排除**：排除词机制防止误伤正常对象
 
@@ -84,6 +84,14 @@ static void OnBeginCamera(ScriptableRenderContext ctx, Camera cam) { /* 建帧 +
 插件两者都做（默认全自动，零配置生效）：按 `StaticMosaicRecheckInterval`（默认 1 秒）把总开关反复压回 `false`，
 并用 Harmony Prefix 让 `OnBeginCamera` 直接返回、跳过原方法。**不动任何 Renderer 与材质**，所以本体、光照、
 顶点形变都不受影响。
+
+`INWATCH`（`InWatch.Rendering.GenitalMosaic`，2026-12 适配）是同一架构的变体：**没有静态 bool 总开关**，
+由 `[RuntimeInitializeOnLoadMethod(BeforeSceneLoad)] Install()` 直接挂 `RenderPipelineManager.beginContextRendering`
+与 `beginCameraRendering`，并在 `OnBeginCameraRendering` 里 `EnqueuePass`（`GenitalMosaicPass`：Mask/MaskRows/Cells/
+Spread/ColorRows/CellColor/Composite/Solid，shader 由 `Resources.Load("GenitalMosaic")` 加载）。因此它只需方法拦截：
+`StaticMosaicBlockMethods` 同时列 `OnBeginCameraRendering,OnBeginContextRendering`，总开关成员列表无匹配项也无妨。
+> 注意：若该游戏的私密部位**贴图本身**已是马赛克（如 INWATCH 的 `*_pussy_*` 为 32×32 放大到 2048 的像素块），
+> 关掉 Pass 只能去掉屏幕空间叠加层，贴图里的块状像素仍要靠替换贴图解决——模型与 UV 没有问题，重新建模无效。
 
 > 不 Hook 材质 setter 的那条 IL2CPP 递归崩溃结论与此无关：那边是 DMD 包装器“回原方法”又落进同一 detour；
 > 这里 Prefix 返回 false 根本不进原方法，不存在自递归。
@@ -179,9 +187,9 @@ static void OnBeginCamera(ScriptableRenderContext ctx, Camera cam) { /* 建帧 +
 | `MosaicMaterialShaderKeywords` | *(空)* | 限定仅处理 Shader 名含此关键词的材质（留空表示不限制） |
 | `EnableMosaicKeywordOff` | `true` | 同时关闭材质局部与全局的马赛克 Shader Keyword（含 `[Toggle]` 关键字与 `LID_MOSAIC`） |
 | `EnableStaticMosaicOff` | `true` | 关闭整局共用的静态马赛克系统（URP 全屏 Pass 型，详见“第五条处理路径”） |
-| `StaticMosaicTypeNames` | `RosyutsuH.GenitalMosaic` | 目标静态类型全名（逗号分隔），找不到会每 5 秒重试（上限 6 次，新程序集加载后自动重试） |
-| `StaticMosaicSwitchMembers` | `Enabled` | 要强制置 `false` 的静态 bool 成员名（逗号分隔，属性/字段都支持） |
-| `StaticMosaicBlockMethods` | `OnBeginCamera` | 要整段跳过的静态方法名（逗号分隔，典型是 URP 每相机回调） |
+| `StaticMosaicTypeNames` | `RosyutsuH.GenitalMosaic,InWatch.Rendering.GenitalMosaic` | 目标静态类型全名（逗号分隔），找不到会每 5 秒重试（上限 6 次，新程序集加载后自动重试） |
+| `StaticMosaicSwitchMembers` | `Enabled` | 要强制置 `false` 的静态 bool 成员名（逗号分隔，属性/字段都支持）；无此成员的实现（INWATCH）只靠方法拦截 |
+| `StaticMosaicBlockMethods` | `OnBeginCamera,OnBeginCameraRendering,OnBeginContextRendering` | 要整段跳过的静态方法名（逗号分隔，典型是 URP 每相机回调） |
 | `StaticMosaicRecheckInterval` | `1` | 静态系统复查间隔（秒），`0` 禁用 |
 | `MosaicForceRepatch` | `false` | 修改组件开关后重启一次组件（实验项，默认关） |
 | `DisableMethods` | `false` | 方法名拦截（谨慎使用） |
