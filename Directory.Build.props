@@ -2,7 +2,7 @@
 
   <!-- 全仓库唯一的版本号来源：csproj 的 <Version> 与 [BepInPlugin] 均取自这里 -->
   <PropertyGroup>
-    <DemosaicVersion>1.8.2</DemosaicVersion>
+    <DemosaicVersion>1.9.0</DemosaicVersion>
 
     <RootNamespace>DemosaicPlugin</RootNamespace>
     <LangVersion>10.0</LangVersion>

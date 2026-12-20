@@ -17,8 +17,160 @@ namespace DemosaicPlugin
         private readonly MosaicDetector _detector;
         private readonly TransparentMaterialProvider _materialProvider;
 
+        private struct RendererSnapshot
+        {
+            public Renderer Renderer;
+            public Material[] OriginalMaterials;
+            public UnityEngine.Rendering.ShadowCastingMode ShadowCastingMode;
+            public bool ReceiveShadows;
+            public bool ShadowsCaptured;
+        }
+
+        private const int MaxSnapshotCount = 512;
+
         private readonly Dictionary<int, Material[]> _transparentArrays = new Dictionary<int, Material[]>();
+        private readonly Dictionary<int, RendererSnapshot> _rendererSnapshots = new Dictionary<int, RendererSnapshot>();
+        private readonly Dictionary<int, GameObject> _disabledObjects = new Dictionary<int, GameObject>();
         private Material _arraySourceMaterial;
+
+        public void ClearSnapshots()
+        {
+            _rendererSnapshots.Clear();
+            _disabledObjects.Clear();
+        }
+
+        /// <summary>剔除场景内已被游戏销毁对象的死快照，防止阻止 Resources.UnloadUnusedAssets 回收旧材质与贴图。</summary>
+        public void PruneDeadSnapshots()
+        {
+            if (_rendererSnapshots.Count > 0)
+            {
+                List<int> dead = null;
+                foreach (var kvp in _rendererSnapshots)
+                {
+                    if (kvp.Value.Renderer == null)
+                    {
+                        dead = dead ?? new List<int>(8);
+                        dead.Add(kvp.Key);
+                    }
+                }
+                if (dead != null)
+                {
+                    for (int i = 0; i < dead.Count; i++)
+                        _rendererSnapshots.Remove(dead[i]);
+                }
+            }
+
+            if (_disabledObjects.Count > 0)
+            {
+                List<int> dead = null;
+                foreach (var kvp in _disabledObjects)
+                {
+                    if (kvp.Value == null)
+                    {
+                        dead = dead ?? new List<int>(8);
+                        dead.Add(kvp.Key);
+                    }
+                }
+                if (dead != null)
+                {
+                    for (int i = 0; i < dead.Count; i++)
+                        _disabledObjects.Remove(dead[i]);
+                }
+            }
+        }
+
+        /// <summary>恢复本场景内所有被透明化或禁用的对象，用于热关插件或一键对比有码/无码。</summary>
+        public int RestoreAll()
+        {
+            int restored = 0;
+            using (DemosaicEngine.EnterMaterialGuard())
+            {
+                foreach (var kvp in _rendererSnapshots)
+                {
+                    var snap = kvp.Value;
+                    if (snap.Renderer == null) continue;
+                    try
+                    {
+                        if (snap.OriginalMaterials != null)
+                            RuntimeInterop.SetSharedMaterials(snap.Renderer, snap.OriginalMaterials);
+                        if (snap.ShadowsCaptured)
+                        {
+                            snap.Renderer.shadowCastingMode = snap.ShadowCastingMode;
+                            snap.Renderer.receiveShadows = snap.ReceiveShadows;
+                        }
+                        _detector.InvalidateRendererMemo(kvp.Key);
+                        restored++;
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                foreach (var kvp in _disabledObjects)
+                {
+                    var go = kvp.Value;
+                    if (go == null) continue;
+                    try
+                    {
+                        go.SetActive(true);
+                        restored++;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            _rendererSnapshots.Clear();
+            _disabledObjects.Clear();
+            return restored;
+        }
+
+        private void CaptureRendererSnapshot(Renderer renderer, Material[] currentMaterials)
+        {
+            if (renderer == null || currentMaterials == null) return;
+            int id = renderer.GetInstanceID();
+            if (_rendererSnapshots.ContainsKey(id)) return;
+            if (_rendererSnapshots.Count >= MaxSnapshotCount)
+            {
+                PruneDeadSnapshots();
+                if (_rendererSnapshots.Count >= MaxSnapshotCount) return;
+            }
+
+            var copy = new Material[currentMaterials.Length];
+            for (int i = 0; i < currentMaterials.Length; i++)
+                copy[i] = currentMaterials[i];
+
+            var snap = new RendererSnapshot
+            {
+                Renderer = renderer,
+                OriginalMaterials = copy
+            };
+            try
+            {
+                snap.ShadowCastingMode = renderer.shadowCastingMode;
+                snap.ReceiveShadows = renderer.receiveShadows;
+                snap.ShadowsCaptured = true;
+            }
+            catch
+            {
+            }
+            _rendererSnapshots[id] = snap;
+        }
+
+        private void DisableObjectTracked(GameObject go)
+        {
+            if (go == null) return;
+            int id = go.GetInstanceID();
+            if (go.activeSelf && !_disabledObjects.ContainsKey(id))
+            {
+                if (_disabledObjects.Count >= MaxSnapshotCount)
+                    PruneDeadSnapshots();
+                if (_disabledObjects.Count < MaxSnapshotCount)
+                    _disabledObjects[id] = go;
+            }
+            go.SetActive(false);
+        }
 
         public MosaicProcessor(DemosaicSettings settings, ManualLogSource log, MosaicDetector detector,
             TransparentMaterialProvider materialProvider)
@@ -46,7 +198,7 @@ namespace DemosaicPlugin
                 switch (mode)
                 {
                     case RemoveMode.Disable:
-                        go.SetActive(false);
+                        DisableObjectTracked(go);
                         break;
 
                     case RemoveMode.Destroy:
@@ -55,17 +207,50 @@ namespace DemosaicPlugin
 
                     case RemoveMode.Transparent:
                     {
-                        var renderer = go.GetComponent<Renderer>();
-                        var materials = renderer != null ? RuntimeInterop.GetSharedMaterials(renderer) : null;
-                        if (material != null && materials != null && materials.Length > 0)
+                        if (material == null)
                         {
-                            RuntimeInterop.SetSharedMaterials(renderer, GetTransparentMaterials(materials.Length, material));
-                            DisableShadows(renderer);
+                            _log?.LogWarning($"无法对 {go.name} 应用透明模式，降级为禁用对象。");
+                            DisableObjectTracked(go);
+                            break;
+                        }
+
+                        var renderer = go.GetComponent<Renderer>();
+                        if (renderer != null)
+                        {
+                            var materials = RuntimeInterop.GetSharedMaterials(renderer);
+                            if (materials != null && materials.Length > 0)
+                            {
+                                CaptureRendererSnapshot(renderer, materials);
+                                RuntimeInterop.SetSharedMaterials(renderer, GetTransparentMaterials(materials.Length, material));
+                                DisableShadows(renderer);
+                            }
+                            else
+                            {
+                                _log?.LogWarning($"无法对 {go.name} 应用透明模式，降级为禁用对象。");
+                                DisableObjectTracked(go);
+                            }
                         }
                         else
                         {
-                            _log?.LogWarning($"无法对 {go.name} 应用透明模式，降级为禁用对象。");
-                            go.SetActive(false);
+                            // 空父节点：尝试透明化子 Renderer，无子 Renderer 时再降级为禁用
+                            var children = go.GetComponentsInChildren<Renderer>(true);
+                            if (children.Length == 0)
+                            {
+                                DisableObjectTracked(go);
+                            }
+                            else
+                            {
+                                for (int i = 0; i < children.Length; i++)
+                                {
+                                    var child = children[i];
+                                    if (child == null) continue;
+                                    var childMats = RuntimeInterop.GetSharedMaterials(child);
+                                    if (childMats == null || childMats.Length == 0) continue;
+                                    CaptureRendererSnapshot(child, childMats);
+                                    RuntimeInterop.SetSharedMaterials(child, GetTransparentMaterials(childMats.Length, material));
+                                    DisableShadows(child);
+                                }
+                            }
                         }
                         break;
                     }
@@ -75,7 +260,7 @@ namespace DemosaicPlugin
                         if (material == null)
                         {
                             _log?.LogWarning($"无法对 {go.name} 应用智能模式，降级为禁用对象。");
-                            go.SetActive(false);
+                            DisableObjectTracked(go);
                             break;
                         }
 
@@ -119,6 +304,7 @@ namespace DemosaicPlugin
                         var materials = RuntimeInterop.GetSharedMaterials(renderer);
                         if (materials != null && materials.Length > 0)
                         {
+                            CaptureRendererSnapshot(renderer, materials);
                             RuntimeInterop.SetSharedMaterials(renderer, GetTransparentMaterials(materials.Length, material));
                             DisableShadows(renderer);
                             if (_settings.LogProcessedObjects.Value)
@@ -135,7 +321,7 @@ namespace DemosaicPlugin
                 if (_settings.RemoveModeEntry.Value == RemoveMode.Destroy)
                     Object.Destroy(renderer.gameObject);
                 else
-                    renderer.gameObject.SetActive(false);
+                    DisableObjectTracked(renderer.gameObject);
             }
         }
 
@@ -146,7 +332,7 @@ namespace DemosaicPlugin
             if (materials == null || materials.Length == 0)
             {
                 if (_detector != null && _detector.IsObjectNameOrParentMosaic(renderer.gameObject))
-                    renderer.gameObject.SetActive(false);
+                    DisableObjectTracked(renderer.gameObject);
                 return;
             }
 
@@ -154,8 +340,10 @@ namespace DemosaicPlugin
             bool allTransparent = true;
             for (int i = 0; i < materials.Length; i++)
             {
+                if (materials[i] == null) continue;
                 if (IsMosaicMaterial(materials[i]))
                 {
+                    if (!changed) CaptureRendererSnapshot(renderer, materials);
                     materials[i] = transparentMaterial;
                     changed = true;
                 }
@@ -180,6 +368,7 @@ namespace DemosaicPlugin
             // 避免"网格名/组件名命中"把整块皮肤误伤掉
             if (_detector != null && _detector.IsObjectNameOrParentMosaic(renderer.gameObject))
             {
+                CaptureRendererSnapshot(renderer, materials);
                 RuntimeInterop.SetSharedMaterials(renderer, GetTransparentMaterials(materials.Length, transparentMaterial));
                 DisableShadows(renderer);
                 if (_settings.LogProcessedObjects.Value)

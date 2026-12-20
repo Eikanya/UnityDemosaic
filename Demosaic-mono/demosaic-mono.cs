@@ -24,7 +24,7 @@ namespace DemosaicPlugin
 
         private void Update()
         {
-            _engine?.Update(Time.deltaTime);
+            _engine?.Update(Time.unscaledDeltaTime);
         }
 
         private void OnDestroy()

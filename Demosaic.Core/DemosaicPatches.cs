@@ -13,7 +13,7 @@ namespace DemosaicPlugin
         public static void InstantiatePostfix(Object __result)
         {
             var engine = DemosaicEngine.Instance;
-            if (engine == null || __result == null) return;
+            if (engine == null || __result == null || !engine.IsRealtimeObjectHookEnabled) return;
 
             try
             {
@@ -62,7 +62,7 @@ namespace DemosaicPlugin
         {
             if (!value) return;
             var engine = DemosaicEngine.Instance;
-            if (engine == null) return;
+            if (engine == null || !engine.IsRealtimeObjectHookEnabled) return;
 
             try
             {

@@ -21,12 +21,14 @@ namespace DemosaicPlugin
 
         /// <summary>Shader 属性生效阈值的配置键，引擎在热重载时需要按名识别。</summary>
         public const string ShaderPropertyThresholdKey = "ShaderPropertyValueThreshold";
+        private const int CurrentConfigSchemaVersion = 2;
 
         private readonly ConfigFile _config;
         private readonly ManualLogSource _log;
 
         public ConfigEntry<bool> EnablePlugin;
         public ConfigEntry<RemoveMode> RemoveModeEntry;
+        public ConfigEntry<KeyCode> TogglePluginKey;
         public ConfigEntry<KeyCode> ManualScanKey;
         public ConfigEntry<KeyCode> ExportSceneKey;
         public ConfigEntry<bool> IncludeInactiveObjects;
@@ -39,6 +41,7 @@ namespace DemosaicPlugin
         public ConfigEntry<int> ScanBatchSize;
         public ConfigEntry<float> ScanTimeBudgetMs;
         public ConfigEntry<bool> ReverifyProcessedRenderers;
+        public ConfigEntry<bool> EnableRealtimeObjectHook;
 
         public ConfigEntry<string> ObjectNameKeywords;
         public ConfigEntry<string> MaterialNameKeywords;
@@ -58,7 +61,14 @@ namespace DemosaicPlugin
         public ConfigEntry<bool> EnableCameraEffectDetection;
         public ConfigEntry<string> CameraEffectKeywords;
         public ConfigEntry<bool> EnableDecalDetection;
+        public ConfigEntry<bool> EnableUiMosaicDetection;
+        public ConfigEntry<bool> EnableTextureOverride;
+        public ConfigEntry<string> TextureOverrideDir;
+        public ConfigEntry<bool> EnableBakedTextureSmooth;
+        public ConfigEntry<string> BakedTextureSmoothKeywords;
+        public ConfigEntry<int> BakedTextureSmoothGridSize;
         public ConfigEntry<bool> EnableMaterialSetterHook;
+        public ConfigEntry<int> ConfigSchemaVersion;
         public ConfigEntry<bool> EnableMosaicSwitchOff;
         public ConfigEntry<string> MosaicSwitchComponentTypes;
         public ConfigEntry<string> MosaicSwitchFieldKeywords;
@@ -103,6 +113,7 @@ namespace DemosaicPlugin
         public string[] StaticMosaicAutoTypePatternArray;
         public string[] StaticMosaicSwitchMemberArray;
         public string[] StaticMosaicBlockMethodArray;
+        public string[] BakedTextureSmoothKeywordArray;
 
         private DemosaicSettings(ConfigFile config, ManualLogSource log)
         {
@@ -122,6 +133,7 @@ namespace DemosaicPlugin
             {
                 settings.BindAll();
                 settings.ImportLegacyValues(legacySnapshot);
+                settings.UpgradeSchemaDefaults(legacySnapshot);
             }
             finally
             {
@@ -153,6 +165,8 @@ namespace DemosaicPlugin
                 Desc("总开关：是否启用去马赛克插件。支持运行中改配置热开关。"));
             RemoveModeEntry = _config.Bind(SectionGeneral, "RemoveMode", RemoveMode.Smart,
                 Desc("去码模式（推荐 Smart）：Smart=仅替换马赛克材质槽并保留本体，Transparent=整对象透明，Disable=隐藏对象，Destroy=销毁对象（可能引发报错）。"));
+            TogglePluginKey = _config.Bind(SectionGeneral, "TogglePluginKey", KeyCode.None,
+                Desc("一键开关插件并恢复/重新去码的对比热键（默认 None 禁用；可设为如 F7 快速对比有码/无码效果）。"));
             ManualScanKey = _config.Bind(SectionGeneral, "ManualScanKey", KeyCode.F10,
                 Desc("手动触发全场景重扫的热键（画面出现漏码时按一次）。若与其他插件冲突可改为其他 KeyCode 或 None 禁用。"));
             ExportSceneKey = _config.Bind(SectionGeneral, "ExportSceneKey", KeyCode.F11,
@@ -182,6 +196,8 @@ namespace DemosaicPlugin
                     new AcceptableValueRange<float>(0.5f, 16f)));
             ReverifyProcessedRenderers = _config.Bind(SectionScan, "ReverifyProcessedRenderers", true,
                 Desc("周期扫描时是否复核已处理过的 Renderer，防止游戏把材质重新切回马赛克。"));
+            EnableRealtimeObjectHook = _config.Bind(SectionScan, "EnableRealtimeObjectHook", true,
+                Desc("是否启用 GameObject.SetActive / Instantiate 实时对象拦截。纯静态 Pass 型游戏（如 INWATCH/Roshutsu_H）可关闭以进一步降低对象池开销。"));
 
             // ── 检测关键词设置（逗号分隔，不区分大小写，子串匹配） ──
             ObjectNameKeywords = _config.Bind(SectionDetection, "ObjectNameKeywords",
@@ -225,8 +241,23 @@ namespace DemosaicPlugin
                 Desc("相机后处理组件及 URP ScriptableRendererFeature 的名称/类型关键词（逗号分隔）。"));
             EnableDecalDetection = _config.Bind(SectionAdvanced, "EnableDecalDetection", true,
                 Desc("禁用材质命中马赛克规则的 Built-in Projector 与 URP DecalProjector 贴花。"));
+            EnableUiMosaicDetection = _config.Bind(SectionAdvanced, "EnableUiMosaicDetection", true,
+                Desc("禁用名称或材质命中马赛克规则的 UGUI / Canvas 覆盖层（适配 2D / Live2D / Spine 类游戏）。"));
+            EnableTextureOverride = _config.Bind(SectionAdvanced, "EnableTextureOverride", true,
+                Desc("启用外部贴图按名热替换（适配贴图烘焙型马赛克）：目录为空时零开销；修改 PNG 后按 F10 即可热重载。"));
+            TextureOverrideDir = _config.Bind(SectionAdvanced, "TextureOverrideDir", "",
+                Desc("外部替换贴图目录（留空=插件同级 Demosaic/Textures；支持子目录与 .png/.jpg，文件名与游戏贴图同名即可，支持 .linear.png/.srgb.png 后缀）。"));
+            EnableBakedTextureSmooth = _config.Bind(SectionAdvanced, "EnableBakedTextureSmooth", true,
+                Desc("启用烘焙块状贴图 GPU 自动柔化去块：对无外部替换 PNG 但命中关键词的颜色贴图，在 GPU 上降采样+多级双线性平滑消除硬方格。"));
+            BakedTextureSmoothKeywords = _config.Bind(SectionAdvanced, "BakedTextureSmoothKeywords", "pussy,vulva",
+                Desc("需要自动 GPU 去块柔化的贴图名关键词（逗号分隔，自动跳过法线与遮罩贴图）。"));
+            BakedTextureSmoothGridSize = _config.Bind(SectionAdvanced, "BakedTextureSmoothGridSize", 32,
+                Desc("GPU 去块柔化的基础网格尺寸（像素，越小柔化越强；INWATCH 的 32×32 块状贴图推荐 32）。",
+                    new AcceptableValueRange<int>(8, 256)));
             EnableMaterialSetterHook = _config.Bind(SectionAdvanced, "EnableMaterialSetterHook", true,
                 Desc("实时拦截 Renderer 材质赋值事件（仅 Mono 生效；IL2CPP 下因运行时递归限制会自动跳过并由监视列表兜底）。"));
+            ConfigSchemaVersion = _config.Bind(SectionAdvanced, "ConfigSchemaVersion", CurrentConfigSchemaVersion,
+                Desc("内部配置架构版本号，用于升级时增量合入新增默认关键词（不覆盖用户自定义值），请勿手动修改。"));
 
             DisableMethods = _config.Bind(SectionAdvanced, "DisableMethods", false,
                 Desc("【慎用/需重启】按方法名 Harmony 拦截马赛克相关函数。可能误伤游戏逻辑，仅在常规去码全部失效时开启。"));
@@ -271,10 +302,10 @@ namespace DemosaicPlugin
                 Desc("关闭整局共用的静态马赛克系统（如 URP 全屏 RenderGraph Pass 型：RosyutsuH.GenitalMosaic、InWatch.Rendering.GenitalMosaic）。"));
             EnableStaticMosaicAutoDiscover = _config.Bind(SectionAdvanced, "EnableStaticMosaicAutoDiscover", true,
                 Desc("自动发现静态马赛克系统：按类型短名匹配 + URP 每相机回调签名识别，无需填写游戏命名空间前缀。"));
-            StaticMosaicAutoTypePatterns = _config.Bind(SectionAdvanced, "StaticMosaicAutoTypePatterns", "GenitalMosaic",
+            StaticMosaicAutoTypePatterns = _config.Bind(SectionAdvanced, "StaticMosaicAutoTypePatterns", "GenitalMosaic,Mosaic,Censor,Moza,Pixelat",
                 Desc("自动发现匹配的类型短名关键词（逗号分隔，不区分大小写，不含命名空间）。只接受「静态类 + 含 (ScriptableRenderContext, Camera/List<Camera>) 静态回调」的候选。"));
-            StaticMosaicTypeNames = _config.Bind(SectionAdvanced, "StaticMosaicTypeNames", "RosyutsuH.GenitalMosaic,InWatch.Rendering.GenitalMosaic",
-                Desc("静态马赛克系统的类型全名（逗号分隔，显式指定；自动发现开启时可不填）。找不到会重试，新程序集加载后自动再试。"));
+            StaticMosaicTypeNames = _config.Bind(SectionAdvanced, "StaticMosaicTypeNames", "",
+                Desc("静态马赛克系统的显式类型全名（逗号分隔，默认留空；常规情况由上方自动发现通用命中，仅在非标准回调签名或混淆类名时作为兜底填写）。"));
             StaticMosaicSwitchMembers = _config.Bind(SectionAdvanced, "StaticMosaicSwitchMembers", "Enabled",
                 Desc("静态类上要强制置为 false 的静态 bool 属性/字段名（逗号分隔）。无此成员的实现（如 INWATCH）只靠方法拦截生效。"));
             StaticMosaicBlockMethods = _config.Bind(SectionAdvanced, "StaticMosaicBlockMethods", "OnBeginCamera,OnBeginCameraRendering,OnBeginContextRendering",
@@ -294,27 +325,28 @@ namespace DemosaicPlugin
 
         public void RefreshKeywords()
         {
-            ObjectKeywordArray = Parse(ObjectNameKeywords.Value);
-            MaterialKeywordArray = Parse(MaterialNameKeywords.Value);
-            ShaderKeywordArray = Parse(ShaderNameKeywords.Value);
-            MeshKeywordArray = Parse(MeshNameKeywords.Value);
-            TextureKeywordArray = Parse(TextureKeywords.Value);
-            ComponentKeywordArray = Parse(ComponentNameKeywords.Value);
-            ShaderPropertyKeywordArray = Parse(ShaderPropertyKeywords.Value);
-            ExclusionKeywordArray = Parse(ExclusionKeywords.Value);
-            MethodDisableKeywordArray = Parse(MethodDisableKeywords.Value);
-            MethodExcludeKeywordArray = Parse(MethodExcludeKeywords.Value);
-            CameraEffectKeywordArray = Parse(CameraEffectKeywords.Value);
-            MosaicSwitchTypeKeywordArray = Parse(MosaicSwitchComponentTypes.Value);
-            MosaicSwitchFieldKeywordArray = Parse(MosaicSwitchFieldKeywords.Value);
+            ObjectKeywordArray = ParseCompact(ObjectNameKeywords.Value);
+            MaterialKeywordArray = ParseCompact(MaterialNameKeywords.Value);
+            ShaderKeywordArray = ParseCompact(ShaderNameKeywords.Value);
+            MeshKeywordArray = ParseCompact(MeshNameKeywords.Value);
+            TextureKeywordArray = ParseCompact(TextureKeywords.Value);
+            ComponentKeywordArray = ParseCompact(ComponentNameKeywords.Value);
+            ShaderPropertyKeywordArray = ParseCompact(ShaderPropertyKeywords.Value);
+            ExclusionKeywordArray = ParseCompact(ExclusionKeywords.Value);
+            MethodDisableKeywordArray = ParseCompact(MethodDisableKeywords.Value);
+            MethodExcludeKeywordArray = ParseCompact(MethodExcludeKeywords.Value);
+            CameraEffectKeywordArray = ParseCompact(CameraEffectKeywords.Value);
+            MosaicSwitchTypeKeywordArray = ParseCompact(MosaicSwitchComponentTypes.Value);
+            MosaicSwitchFieldKeywordArray = ParseCompact(MosaicSwitchFieldKeywords.Value);
             MosaicSwitchMethodArray = Parse(MosaicSwitchApplyMethods.Value);
-            MosaicGateMemberArray = Parse(MosaicGateMemberKeywords.Value);
-            MosaicMaterialPropertyArray = Parse(MosaicMaterialPropertyKeywords.Value);
-            MosaicMaterialShaderArray = Parse(MosaicMaterialShaderKeywords.Value);
+            MosaicGateMemberArray = ParseCompact(MosaicGateMemberKeywords.Value);
+            MosaicMaterialPropertyArray = ParseCompact(MosaicMaterialPropertyKeywords.Value);
+            MosaicMaterialShaderArray = ParseCompact(MosaicMaterialShaderKeywords.Value);
             StaticMosaicTypeNameArray = Parse(StaticMosaicTypeNames.Value);
-            StaticMosaicAutoTypePatternArray = Parse(StaticMosaicAutoTypePatterns.Value);
-            StaticMosaicSwitchMemberArray = Parse(StaticMosaicSwitchMembers.Value);
+            StaticMosaicAutoTypePatternArray = ParseCompact(StaticMosaicAutoTypePatterns.Value);
+            StaticMosaicSwitchMemberArray = ParseCompact(StaticMosaicSwitchMembers.Value);
             StaticMosaicBlockMethodArray = Parse(StaticMosaicBlockMethods.Value);
+            BakedTextureSmoothKeywordArray = ParseCompact(BakedTextureSmoothKeywords.Value);
         }
 
         public static string[] Parse(string raw)
@@ -328,6 +360,35 @@ namespace DemosaicPlugin
                 if (trimmed.Length > 0) result.Add(trimmed);
             }
             return result.ToArray();
+        }
+
+        /// <summary>
+        /// 解析用于不区分大小写子串匹配的关键词列表：去重并剔除被更短关键词包含的冗余超串
+        /// （例如同时存在 "moza" 与 "mozaic" 时仅保留 "moza"，语义等价但显著减少匹配次数）。
+        /// </summary>
+        public static string[] ParseCompact(string raw)
+        {
+            var parsed = Parse(raw);
+            if (parsed.Length <= 1) return parsed;
+
+            // 按长度升序排列，确保短词优先保留
+            Array.Sort(parsed, (a, b) => a.Length.CompareTo(b.Length));
+            var compact = new List<string>(parsed.Length);
+            for (int i = 0; i < parsed.Length; i++)
+            {
+                var candidate = parsed[i];
+                bool covered = false;
+                for (int j = 0; j < compact.Count; j++)
+                {
+                    if (candidate.IndexOf(compact[j], StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (!covered) compact.Add(candidate);
+            }
+            return compact.ToArray();
         }
 
         /// <summary>
@@ -349,6 +410,59 @@ namespace DemosaicPlugin
                 _log?.LogDebug($"读取旧配置快照失败: {ex.Message}");
                 return null;
             }
+        }
+
+        /// <summary>
+        /// 版本升级增量合并：对已存在旧版 cfg 的用户，仅追加新版本新增的默认关键词，
+        /// 绝不覆盖用户已经自定义的值。
+        /// </summary>
+        private void UpgradeSchemaDefaults(Dictionary<string, string> legacySnapshot)
+        {
+            if (legacySnapshot == null || legacySnapshot.Count == 0)
+            {
+                ConfigSchemaVersion.Value = CurrentConfigSchemaVersion;
+                return;
+            }
+
+            int diskVersion = 1;
+            if (legacySnapshot.TryGetValue(SectionAdvanced + "||ConfigSchemaVersion", out var rawVer) &&
+                int.TryParse(rawVer, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedVer))
+            {
+                diskVersion = parsedVer;
+            }
+
+            if (diskVersion >= CurrentConfigSchemaVersion)
+                return;
+
+            int merged = 0;
+            merged += MergeMissingTokens(StaticMosaicAutoTypePatterns, "GenitalMosaic", "Mosaic", "Censor", "Moza", "Pixelat");
+            merged += MergeMissingTokens(StaticMosaicBlockMethods, "OnBeginCamera", "OnBeginCameraRendering", "OnBeginContextRendering");
+
+            ConfigSchemaVersion.Value = CurrentConfigSchemaVersion;
+            if (merged > 0)
+                _log?.LogInfo($"配置已增量升级（v{diskVersion}→v{CurrentConfigSchemaVersion}）：向 {merged} 个列表追加了新增默认项（保留用户自定义值）。");
+        }
+
+        private static int MergeMissingTokens(ConfigEntry<string> entry, params string[] defaults)
+        {
+            if (entry == null || defaults == null || defaults.Length == 0) return 0;
+            var existing = Parse(entry.Value);
+            var set = new HashSet<string>(existing, StringComparer.OrdinalIgnoreCase);
+            var list = new List<string>(existing);
+            bool added = false;
+
+            for (int i = 0; i < defaults.Length; i++)
+            {
+                if (set.Add(defaults[i]))
+                {
+                    list.Add(defaults[i]);
+                    added = true;
+                }
+            }
+
+            if (!added) return 0;
+            entry.Value = string.Join(",", list);
+            return 1;
         }
 
         private void ImportLegacyValues(Dictionary<string, string> legacy)

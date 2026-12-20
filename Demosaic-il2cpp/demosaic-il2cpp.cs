@@ -52,7 +52,7 @@ namespace DemosaicPlugin
 
         private void Update()
         {
-            DemosaicEngine.Instance?.Update(Time.deltaTime);
+            DemosaicEngine.Instance?.Update(Time.unscaledDeltaTime);
         }
     }
 }

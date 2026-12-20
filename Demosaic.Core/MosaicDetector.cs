@@ -36,6 +36,7 @@ namespace DemosaicPlugin
         private struct ShaderPropertyProbe
         {
             public string Name;
+            public int NameId;
             public ShaderPropertyType Type;
         }
 
@@ -78,6 +79,14 @@ namespace DemosaicPlugin
             _materialsMemoFrame = -1;
         }
 
+        /// <summary>释放单元素帧缓存引用，避免切场景后短暂拖住上一个 Renderer 的材质数组。</summary>
+        public void ClearRendererMemo()
+        {
+            _materialsMemo = null;
+            _materialsMemoId = -1;
+            _materialsMemoFrame = -1;
+        }
+
         /// <summary>材质被修改或重新赋值后主动使单元素缓存失效，避免同帧读到旧数组。</summary>
         public void InvalidateRendererMemo(int rendererId)
         {
@@ -86,6 +95,27 @@ namespace DemosaicPlugin
                 _materialsMemo = null;
                 _materialsMemoId = -1;
                 _materialsMemoFrame = -1;
+            }
+        }
+
+        /// <summary>材质属性/关键字被原地修改后，立即使该材质的判定缓存失效。</summary>
+        public void InvalidateMaterial(Material mat)
+        {
+            if (mat == null) return;
+            int matId = mat.GetInstanceID();
+            _materialCache.Remove(matId);
+            _dormantRetryAt.Remove(matId);
+        }
+
+        /// <summary>使 Renderer 当前引用的所有材质判定缓存失效（用于材质被动态替换或原地修改后）。</summary>
+        public void InvalidateRendererMaterials(Renderer renderer)
+        {
+            var materials = GetMaterials(renderer);
+            if (materials == null) return;
+            for (int i = 0; i < materials.Length; i++)
+            {
+                if (materials[i] != null)
+                    InvalidateMaterial(materials[i]);
             }
         }
 
@@ -142,7 +172,7 @@ namespace DemosaicPlugin
             if (_materialCache.TryGetValue(matId, out var cached))
             {
                 // 属性值可能被游戏随时改动，"存在但关闭" 的结论到期后需要重探
-                if (!_dormantRetryAt.TryGetValue(matId, out var retryAt) || Time.time < retryAt)
+                if (!_dormantRetryAt.TryGetValue(matId, out var retryAt) || Time.unscaledTime < retryAt)
                     return cached;
             }
 
@@ -150,7 +180,7 @@ namespace DemosaicPlugin
             _materialCache[matId] = verdict;
 
             if (verdict == MaterialVerdict.Dormant)
-                _dormantRetryAt[matId] = Time.time + DormantReprobeSeconds;
+                _dormantRetryAt[matId] = Time.unscaledTime + DormantReprobeSeconds;
             else
                 _dormantRetryAt.Remove(matId);
 
@@ -368,7 +398,11 @@ namespace DemosaicPlugin
                     for (int i = 0; i < propertyIds.Length; i++)
                     {
                         var texture = mat.GetTexture(propertyIds[i]);
-                        if (texture != null && ContainsAny(texture.name, _settings.TextureKeywordArray))
+                        if (texture == null) continue;
+                        string texName = texture.name;
+                        if (string.IsNullOrEmpty(texName) || texName.StartsWith("CleanTex", StringComparison.Ordinal))
+                            continue;
+                        if (ContainsAny(texName, _settings.TextureKeywordArray))
                             return MaterialVerdict.Hit;
                     }
                 }
@@ -406,8 +440,8 @@ namespace DemosaicPlugin
                 try
                 {
                     float value = probe.Type == ShaderPropertyType.Int
-                        ? mat.GetInt(probe.Name)
-                        : mat.GetFloat(probe.Name);
+                        ? mat.GetInt(probe.NameId)
+                        : mat.GetFloat(probe.NameId);
 
                     if (value > threshold) return MaterialVerdict.Hit;
                     verdict = MaterialVerdict.Dormant;
@@ -443,7 +477,12 @@ namespace DemosaicPlugin
                         if (!ContainsAny(name, keywords)) continue;
 
                         found = found ?? new List<ShaderPropertyProbe>(4);
-                        found.Add(new ShaderPropertyProbe { Name = name, Type = shader.GetPropertyType(i) });
+                        found.Add(new ShaderPropertyProbe
+                        {
+                            Name = name,
+                            NameId = Shader.PropertyToID(name),
+                            Type = shader.GetPropertyType(i)
+                        });
                     }
                     if (found != null) probes = found.ToArray();
                 }

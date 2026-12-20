@@ -17,6 +17,8 @@ namespace DemosaicPlugin
         private static bool _bepInExInputInitialized;
         private static PropertyInfo _bepInExInputCurrentProp;
         private static MethodInfo _bepInExInputGetKeyDown;
+        private static object _cachedBepInExInputInstance;
+        private static Func<KeyCode, bool> _bepInExGetKeyDownDelegate;
         private static bool _legacyInputAvailable = true;
         private static bool _warned;
 
@@ -31,10 +33,30 @@ namespace DemosaicPlugin
         // 只用于 isPressed 回退路径的边沿检测（记录"已经按住"的键）
         private static readonly HashSet<KeyCode> HeldKeys = new HashSet<KeyCode>();
         private static readonly Dictionary<KeyCode, object> KeyControlCache = new Dictionary<KeyCode, object>();
+        private static readonly Dictionary<KeyCode, Func<bool>> KeyPressedDelegateCache = new Dictionary<KeyCode, Func<bool>>();
         private static object _cachedKeyboard;
+        private static float _nextKeyboardProbeAt;
+        private static Func<object> _keyboardCurrentDelegate;
+
+        /// <summary>插件卸载时释放静态缓存与日志引用，防止热重载时残留旧对象。</summary>
+        public static void Reset()
+        {
+            Log = null;
+            HeldKeys.Clear();
+            KeyControlCache.Clear();
+            KeyPressedDelegateCache.Clear();
+            KeyEnumCache.Clear();
+            _cachedKeyboard = null;
+            _nextKeyboardProbeAt = 0f;
+            _keyboardCurrentDelegate = null;
+            _cachedBepInExInputInstance = null;
+            _bepInExGetKeyDownDelegate = null;
+        }
 
         public static bool GetKeyDown(KeyCode key)
         {
+            if (key == KeyCode.None) return false;
+
             if (TryBepInExUnityInputKeyDown(key, out bool bepPressed))
                 return bepPressed;
 
@@ -106,23 +128,54 @@ namespace DemosaicPlugin
 
             try
             {
-                var current = _bepInExInputCurrentProp.GetValue(null);
-                if (current == null) return false;
-                if (_bepInExInputGetKeyDown.Invoke(current, new object[] { key }) is bool result)
+                if (_bepInExGetKeyDownDelegate == null)
                 {
-                    pressed = result;
-                    return true;
+                    var current = _bepInExInputCurrentProp.GetValue(null);
+                    if (current == null) return false;
+
+                    if (!ReferenceEquals(current, _cachedBepInExInputInstance))
+                    {
+                        _cachedBepInExInputInstance = current;
+                        try
+                        {
+                            _bepInExGetKeyDownDelegate = (Func<KeyCode, bool>)Delegate.CreateDelegate(
+                                typeof(Func<KeyCode, bool>), current, _bepInExInputGetKeyDown, false);
+                        }
+                        catch
+                        {
+                            _bepInExGetKeyDownDelegate = null;
+                        }
+                    }
+
+                    if (_bepInExGetKeyDownDelegate == null)
+                    {
+                        if (_bepInExInputGetKeyDown.Invoke(current, new object[] { key }) is bool fallbackResult)
+                        {
+                            pressed = fallbackResult;
+                            return true;
+                        }
+                        return false;
+                    }
                 }
+
+                pressed = _bepInExGetKeyDownDelegate(key);
+                return true;
+            }
+            catch (NullReferenceException)
+            {
+                // BepInEx 6 内置的 NewInputSystem.GetControl 未对 Keyboard.current 判空，无键盘或未就绪时直接返回 false
+                return true;
             }
             catch (TargetInvocationException tie) when (tie.InnerException is NullReferenceException)
             {
-                // BepInEx 6 内置的 NewInputSystem.GetControl 未对 Keyboard.current 判空，无键盘或未就绪时直接返回 false
                 return true;
             }
             catch (Exception ex)
             {
                 _bepInExInputCurrentProp = null;
                 _bepInExInputGetKeyDown = null;
+                _cachedBepInExInputInstance = null;
+                _bepInExGetKeyDownDelegate = null;
                 Log?.LogDebug($"BepInEx.UnityInput 调用失败（{ex.GetType().Name}），回退到内置输入通道。");
             }
 
@@ -147,27 +200,46 @@ namespace DemosaicPlugin
                 var keyControl = GetKeyControl(key);
                 if (keyControl == null) return false;
 
-                if (_keyWasPressedProp != null)
+                if (!KeyPressedDelegateCache.TryGetValue(key, out var reader))
                 {
-                    if (_keyWasPressedProp.GetValue(keyControl) is bool pressed) return pressed;
-                }
-                else if (_keyIsPressedProp != null)
-                {
-                    // isPressed 是电平信号：按住会一直是 true。这里自己补边沿检测，
-                    // 否则按住 F10/F11 会每帧触发全量重扫 / 导出。
-                    if (_keyIsPressedProp.GetValue(keyControl) is bool isPressed)
+                    var getter = (_keyWasPressedProp ?? _keyIsPressedProp)?.GetGetMethod();
+                    if (getter != null)
                     {
-                        if (!isPressed)
+                        try
                         {
-                            HeldKeys.Remove(key);
-                            return false;
+                            reader = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), keyControl, getter, false);
                         }
-
-                        return HeldKeys.Add(key);   // 首次按下返回 true，持续按住返回 false
+                        catch
+                        {
+                            reader = null;
+                        }
                     }
+                    KeyPressedDelegateCache[key] = reader;
                 }
 
-                return false;
+                bool state;
+                if (reader != null)
+                {
+                    state = reader();
+                }
+                else
+                {
+                    var prop = _keyWasPressedProp ?? _keyIsPressedProp;
+                    if (!(prop.GetValue(keyControl) is bool raw)) return false;
+                    state = raw;
+                }
+
+                if (_keyWasPressedProp != null)
+                    return state;
+
+                // isPressed 是电平信号：按住会一直是 true。这里自己补边沿检测，
+                // 否则按住 F10/F11 会每帧触发全量重扫 / 导出。
+                if (!state)
+                {
+                    HeldKeys.Remove(key);
+                    return false;
+                }
+                return HeldKeys.Add(key);
             }
             catch
             {
@@ -178,13 +250,25 @@ namespace DemosaicPlugin
         /// <summary>缓存 KeyControl 实例，避免每帧反射 Invoke；键盘设备变化或未就绪时不缓存失效结果。</summary>
         private static object GetKeyControl(KeyCode key)
         {
-            var keyboard = _keyboardCurrentProp?.GetValue(null);
-            if (keyboard == null) return null;
+            if (_cachedKeyboard == null && Time.unscaledTime < _nextKeyboardProbeAt)
+                return null;
+
+            object keyboard = _keyboardCurrentDelegate != null
+                ? _keyboardCurrentDelegate()
+                : _keyboardCurrentProp?.GetValue(null);
+
+            if (keyboard == null)
+            {
+                _cachedKeyboard = null;
+                _nextKeyboardProbeAt = Time.unscaledTime + 0.5f;
+                return null;
+            }
 
             if (!ReferenceEquals(keyboard, _cachedKeyboard))
             {
                 _cachedKeyboard = keyboard;
                 KeyControlCache.Clear();
+                KeyPressedDelegateCache.Clear();
             }
 
             if (KeyControlCache.TryGetValue(key, out var cached))
@@ -268,6 +352,18 @@ namespace DemosaicPlugin
                 }
 
                 _keyboardCurrentProp = keyboardType.GetProperty("current", BindingFlags.Public | BindingFlags.Static);
+                var currentGetter = _keyboardCurrentProp?.GetGetMethod();
+                if (currentGetter != null)
+                {
+                    try
+                    {
+                        _keyboardCurrentDelegate = (Func<object>)Delegate.CreateDelegate(typeof(Func<object>), currentGetter, false);
+                    }
+                    catch
+                    {
+                        _keyboardCurrentDelegate = null;
+                    }
+                }
                 _keyboardIndexer = keyboardType.GetProperty("Item", new[] { _keyEnumType })?.GetGetMethod()
                                    ?? keyboardType.GetMethod("get_Item", new[] { _keyEnumType });
 
