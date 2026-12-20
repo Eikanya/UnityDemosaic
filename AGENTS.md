@@ -48,7 +48,10 @@
     （默认 `StaticMosaicBlockMethods` 已含 `OnBeginCameraRendering,OnBeginContextRendering`）。
   - ⚠ INWATCH 另有**贴图层马赛克**：`*_pussy_*` 系列 2048 贴图实为 32×32 像素块放大（64px/块），
     关 Pass 后仍会看到块状贴图；这类只能替换贴图（重绘/AI 超分），与模型/UV 无关，重新建模无效。
-  反查方法：`Assembly-CSharp.dll` 的 `#Strings` 堆搜 `mosaic`，找 `Abstract+Sealed` 的静态类。
+  - 自动发现（1.8.2，`EnableStaticMosaicAutoDiscover` 默认开）：扫程序集里「静态类 + 短名含 `GenitalMosaic`
+    （`StaticMosaicAutoTypePatterns`）+ 带 `(ScriptableRenderContext, Camera/List<Camera>)` 静态回调」的类型，
+    **按签名**收集并 Prefix 拦截回调，无需写命名空间前缀；`StaticMosaicTypeNames` 仅作显式兜底。
+  - 反查方法：`Assembly-CSharp.dll` 的 `#Strings` 堆搜 `mosaic`，找 `Abstract+Sealed` 的静态类。
   ⚠ 不要把这类静态类塞进 `MosaicSwitchComponentTypes` —— 那条路径只认 MonoBehaviour。
 
 ## 构建

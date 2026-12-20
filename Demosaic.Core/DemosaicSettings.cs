@@ -74,6 +74,8 @@ namespace DemosaicPlugin
         public ConfigEntry<bool> MosaicForceRepatch;
         public ConfigEntry<bool> EnableMosaicKeywordOff;
         public ConfigEntry<bool> EnableStaticMosaicOff;
+        public ConfigEntry<bool> EnableStaticMosaicAutoDiscover;
+        public ConfigEntry<string> StaticMosaicAutoTypePatterns;
         public ConfigEntry<string> StaticMosaicTypeNames;
         public ConfigEntry<string> StaticMosaicSwitchMembers;
         public ConfigEntry<string> StaticMosaicBlockMethods;
@@ -98,6 +100,7 @@ namespace DemosaicPlugin
         public string[] MosaicMaterialPropertyArray;
         public string[] MosaicMaterialShaderArray;
         public string[] StaticMosaicTypeNameArray;
+        public string[] StaticMosaicAutoTypePatternArray;
         public string[] StaticMosaicSwitchMemberArray;
         public string[] StaticMosaicBlockMethodArray;
 
@@ -266,8 +269,12 @@ namespace DemosaicPlugin
 
             EnableStaticMosaicOff = _config.Bind(SectionAdvanced, "EnableStaticMosaicOff", true,
                 Desc("关闭整局共用的静态马赛克系统（如 URP 全屏 RenderGraph Pass 型：RosyutsuH.GenitalMosaic、InWatch.Rendering.GenitalMosaic）。"));
+            EnableStaticMosaicAutoDiscover = _config.Bind(SectionAdvanced, "EnableStaticMosaicAutoDiscover", true,
+                Desc("自动发现静态马赛克系统：按类型短名匹配 + URP 每相机回调签名识别，无需填写游戏命名空间前缀。"));
+            StaticMosaicAutoTypePatterns = _config.Bind(SectionAdvanced, "StaticMosaicAutoTypePatterns", "GenitalMosaic",
+                Desc("自动发现匹配的类型短名关键词（逗号分隔，不区分大小写，不含命名空间）。只接受「静态类 + 含 (ScriptableRenderContext, Camera/List<Camera>) 静态回调」的候选。"));
             StaticMosaicTypeNames = _config.Bind(SectionAdvanced, "StaticMosaicTypeNames", "RosyutsuH.GenitalMosaic,InWatch.Rendering.GenitalMosaic",
-                Desc("静态马赛克系统的类型全名（逗号分隔）。当前游戏不含该类时前 30 秒后停止轮询，零常驻开销。"));
+                Desc("静态马赛克系统的类型全名（逗号分隔，显式指定；自动发现开启时可不填）。找不到会重试，新程序集加载后自动再试。"));
             StaticMosaicSwitchMembers = _config.Bind(SectionAdvanced, "StaticMosaicSwitchMembers", "Enabled",
                 Desc("静态类上要强制置为 false 的静态 bool 属性/字段名（逗号分隔）。无此成员的实现（如 INWATCH）只靠方法拦截生效。"));
             StaticMosaicBlockMethods = _config.Bind(SectionAdvanced, "StaticMosaicBlockMethods", "OnBeginCamera,OnBeginCameraRendering,OnBeginContextRendering",
@@ -305,6 +312,7 @@ namespace DemosaicPlugin
             MosaicMaterialPropertyArray = Parse(MosaicMaterialPropertyKeywords.Value);
             MosaicMaterialShaderArray = Parse(MosaicMaterialShaderKeywords.Value);
             StaticMosaicTypeNameArray = Parse(StaticMosaicTypeNames.Value);
+            StaticMosaicAutoTypePatternArray = Parse(StaticMosaicAutoTypePatterns.Value);
             StaticMosaicSwitchMemberArray = Parse(StaticMosaicSwitchMembers.Value);
             StaticMosaicBlockMethodArray = Parse(StaticMosaicBlockMethods.Value);
         }

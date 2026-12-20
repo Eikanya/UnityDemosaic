@@ -525,7 +525,7 @@ namespace DemosaicPlugin
             }
 
             if (key.StartsWith("StaticMosaic", StringComparison.OrdinalIgnoreCase) ||
-                key == "EnableStaticMosaicOff")
+                key == "EnableStaticMosaicOff" || key == "EnableStaticMosaicAutoDiscover")
             {
                 _settings.RefreshKeywords();
                 ResetStaticSystemCache();

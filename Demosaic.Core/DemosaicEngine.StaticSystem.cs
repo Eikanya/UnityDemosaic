@@ -33,6 +33,8 @@ namespace DemosaicPlugin
             public PropertyInfo[] SwitchProperties;   // 要强制 false 的静态 bool 属性
             public FieldInfo[] SwitchFields;          // 同上，字段形式
             public MethodInfo[] BlockedMethods;       // 已整段跳过的静态方法
+            public bool AutoDiscovered;               // 由自动发现命中（短名模式 + URP 回调签名），非配置显式指定
+            public MethodInfo[] AutoBlockedMethods;   // 自动发现时按回调签名收集的方法（不依赖方法名）
             public bool HooksTried;                   // 方法拦截只尝试一次，失败不每轮回撞
             public bool SwitchLogged;                 // 首次压开关的日志
             public bool FlipLogged;                   // 「游戏又把开关打开了」的日志
@@ -78,13 +80,17 @@ namespace DemosaicPlugin
 
             var typeNames = _settings.StaticMosaicTypeNameArray;
             var memberNames = _settings.StaticMosaicSwitchMemberArray;
-            if (typeNames == null || typeNames.Length == 0)
+            bool autoDiscover = _settings.EnableStaticMosaicAutoDiscover.Value &&
+                                _settings.StaticMosaicAutoTypePatternArray.Length > 0;
+            bool hasExplicit = typeNames != null && typeNames.Length > 0;
+            if (!hasExplicit && !autoDiscover)
             {
                 _staticRetryAt = Time.time + 5f;
                 return false;
             }
 
             _staticStates.Clear();
+            var seenFullNames = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < typeNames.Length; i++)
             {
                 var type = FindTypeByName(typeNames[i]);
@@ -93,12 +99,17 @@ namespace DemosaicPlugin
                     _log.LogDebug($"暂未找到静态马赛克系统类型 {typeNames[i]}，稍后重试。");
                     continue;
                 }
+                if (type.FullName == null || !seenFullNames.Add(type.FullName)) continue;
 
                 var state = new StaticSystemState { Type = type };
                 state.SwitchProperties = CollectStaticBoolProperties(type, memberNames);
                 state.SwitchFields = CollectStaticBoolFields(type, memberNames);
                 _staticStates.Add(state);
             }
+
+            // 通用自动发现：不填任何游戏命名空间前缀，也能按短名 + URP 回调签名命中同类实现。
+            if (_settings.EnableStaticMosaicAutoDiscover.Value)
+                DiscoverStaticSystems(memberNames, seenFullNames);
 
             if (_staticStates.Count == 0)
             {
@@ -123,6 +134,127 @@ namespace DemosaicPlugin
 
             _staticResolved = true;
             return true;
+        }
+
+        /// <summary>
+        /// 通用自动发现：不依赖游戏命名空间前缀。
+        /// 命中条件：静态类（Abstract + Sealed，基类 System.Object）+ 短名命中 StaticMosaicAutoTypePatterns
+        /// （默认 GenitalMosaic）+ 至少有一个静态回调签名为 (ScriptableRenderContext, Camera) 或
+        /// (ScriptableRenderContext, List&lt;Camera&gt;) —— 即 URP 每相机/每帧渲染回调。
+        /// 回调按签名而不是方法名收集：RosyutsuH 叫 OnBeginCamera，INWATCH 叫 OnBeginCameraRendering /
+        /// OnBeginContextRendering，同一套规则全部命中；其它游戏只要沿用这套实现也能直接生效。
+        /// 不修改任何 Renderer / 材质，只 patch 回调入口。
+        /// </summary>
+        private void DiscoverStaticSystems(string[] switchMemberNames, HashSet<string> seenFullNames)
+        {
+            var patterns = _settings.StaticMosaicAutoTypePatternArray;
+            if (patterns == null || patterns.Length == 0) return;
+
+            var assemblies = CollectCandidateAssemblies();
+            for (int a = 0; a < assemblies.Count; a++)
+            {
+                Type[] types;
+                try { types = assemblies[a].GetTypes(); }
+                catch (ReflectionTypeLoadException ex) { types = ex.Types; }
+                catch (Exception) { continue; }
+                if (types == null) continue;
+
+                for (int t = 0; t < types.Length; t++)
+                {
+                    var type = types[t];
+                    if (type == null) continue;
+                    if (!IsStaticClass(type)) continue;
+                    if (type.FullName == null || seenFullNames.Contains(type.FullName)) continue;
+                    if (!MosaicDetector.ContainsAny(type.Name, patterns)) continue;
+
+                    var callbacks = CollectRenderCallbacks(type);
+                    if (callbacks.Length == 0) continue;
+
+                    var state = new StaticSystemState
+                    {
+                        Type = type,
+                        AutoDiscovered = true,
+                        AutoBlockedMethods = callbacks,
+                    };
+                    state.SwitchProperties = CollectStaticBoolProperties(type, switchMemberNames);
+                    state.SwitchFields = CollectStaticBoolFields(type, switchMemberNames);
+                    _staticStates.Add(state);
+                    seenFullNames.Add(type.FullName);
+                    _log.LogDebug($"自动发现静态马赛克系统: {type.FullName}（按签名识别回调 {callbacks.Length} 个）");
+                }
+            }
+        }
+
+        private static bool IsStaticClass(Type type)
+        {
+            return type.IsClass && type.IsAbstract && type.IsSealed && type.BaseType == typeof(object) && !type.IsEnum;
+        }
+
+        private static List<Assembly> CollectCandidateAssemblies()
+        {
+            var result = new List<Assembly>();
+            var loaded = AppDomain.CurrentDomain.GetAssemblies();
+            bool hasGameAssembly = false;
+            for (int i = 0; i < loaded.Length; i++)
+            {
+                var asm = loaded[i];
+                if (asm == null || asm.IsDynamic) continue;
+                result.Add(asm);
+                try
+                {
+                    if (string.Equals(asm.GetName().Name, "Assembly-CSharp", StringComparison.Ordinal))
+                        hasGameAssembly = true;
+                }
+                catch (Exception)
+                {
+                }
+            }
+            // IL2CPP 下游戏类型在按需加载的 interop 程序集里，AppDomain 可能还没列出它；
+            // 按名字显式加载一次（Mono 下 Assembly-CSharp 一定已加载，不会走这里）。
+            if (!hasGameAssembly)
+            {
+                try
+                {
+                    var asm = Assembly.Load("Assembly-CSharp");
+                    if (asm != null) result.Add(asm);
+                }
+                catch (Exception)
+                {
+                }
+            }
+            return result;
+        }
+
+        /// <summary>按 URP 回调签名收集静态方法（不按名字），只匹配两参且第二参为 Camera 或 List&lt;Camera&gt;。</summary>
+        private static MethodInfo[] CollectRenderCallbacks(Type type)
+        {
+            MethodInfo[] methods;
+            try { methods = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static); }
+            catch (Exception) { return Array.Empty<MethodInfo>(); }
+
+            var result = new List<MethodInfo>(4);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                var method = methods[i];
+                if (method.IsAbstract || method.IsGenericMethodDefinition || method.ContainsGenericParameters) continue;
+                ParameterInfo[] parameters;
+                try { parameters = method.GetParameters(); }
+                catch (Exception) { continue; }
+                if (parameters.Length != 2) continue;
+
+                // 不直接引用 UnityEngine.Rendering.ScriptableRenderContext 程序集，比较类型全名即可。
+                if (!string.Equals(parameters[0].ParameterType.FullName,
+                        "UnityEngine.Rendering.ScriptableRenderContext", StringComparison.Ordinal))
+                    continue;
+
+                var second = parameters[1].ParameterType;
+                bool isCameraList = second.IsGenericType &&
+                                    second.GetGenericTypeDefinition() == typeof(List<>) &&
+                                    second.GetGenericArguments()[0] == typeof(Camera);
+                if (second != typeof(Camera) && !isCameraList) continue;
+                result.Add(method);
+            }
+            return result.ToArray();
         }
 
         /// <summary>
@@ -236,11 +368,15 @@ namespace DemosaicPlugin
         /// </summary>
         private void HookStaticMethods(StaticSystemState state)
         {
+            // 补丁还没装（插件加载早期），下一轮再来
+            if (_harmony == null) return;
+
             var names = _settings.StaticMosaicBlockMethodArray;
-            if (_harmony == null || names == null || names.Length == 0)
+            var autoMethods = state.AutoBlockedMethods;
+            bool hasNames = names != null && names.Length > 0;
+            bool hasAuto = autoMethods != null && autoMethods.Length > 0;
+            if (!hasNames && !hasAuto)
             {
-                // 补丁还没装（插件加载早期），下一轮再来
-                if (_harmony == null) return;
                 state.HooksTried = true;
                 return;
             }
@@ -248,39 +384,55 @@ namespace DemosaicPlugin
             state.HooksTried = true;
 
             var prefix = new HarmonyMethod(typeof(DemosaicPatches), nameof(DemosaicPatches.StaticSystemSkipPrefix));
-            var blocked = new List<MethodInfo>(names.Length);
+            var blocked = new List<MethodInfo>(hasNames || hasAuto ? 4 : 0);
             const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
 
-            MethodInfo[] methods;
-            try { methods = state.Type.GetMethods(flags); }
-            catch (Exception ex)
+            // ① 配置白名单（按名字，所有静态系统通用）
+            MethodInfo[] methods = null;
+            if (hasNames)
             {
-                _log.LogDebug($"读取 {state.Type.Name} 静态方法失败: {ex.Message}");
-                return;
+                try { methods = state.Type.GetMethods(flags); }
+                catch (Exception ex) { _log.LogDebug($"读取 {state.Type.Name} 静态方法失败: {ex.Message}"); }
             }
-
-            for (int i = 0; i < names.Length; i++)
+            if (methods != null)
             {
-                for (int m = 0; m < methods.Length; m++)
+                for (int i = 0; i < names.Length; i++)
                 {
-                    var method = methods[m];
-                    if (!string.Equals(method.Name, names[i], StringComparison.Ordinal)) continue;
-                    if (method.IsAbstract || method.IsGenericMethodDefinition || method.ContainsGenericParameters) continue;
-
-                    try
+                    for (int m = 0; m < methods.Length; m++)
                     {
-                        if (_patchedStaticMethods.Add(method))
-                            _harmony.Patch(method, prefix: prefix);
-                        blocked.Add(method);
-                    }
-                    catch (Exception ex)
-                    {
-                        _log.LogWarning($"拦截 {state.Type.FullName}.{method.Name} 失败: {ex.Message}");
+                        var method = methods[m];
+                        if (!string.Equals(method.Name, names[i], StringComparison.Ordinal)) continue;
+                        TryBlockStaticMethod(method, prefix, blocked);
                     }
                 }
             }
 
+            // ② 自动发现收集到的 URP 回调（按签名，不依赖方法名和命名空间）
+            if (hasAuto)
+            {
+                for (int i = 0; i < autoMethods.Length; i++)
+                    TryBlockStaticMethod(autoMethods[i], prefix, blocked);
+            }
+
             state.BlockedMethods = blocked.ToArray();
+        }
+
+        /// <summary>给单个静态方法挂 Prefix（返回 false 即整段跳过原方法）；同一个方法只 patch 一次。</summary>
+        private void TryBlockStaticMethod(MethodInfo method, HarmonyMethod prefix, List<MethodInfo> blocked)
+        {
+            if (method == null) return;
+            if (method.IsAbstract || method.IsGenericMethodDefinition || method.ContainsGenericParameters) return;
+            if (blocked.Contains(method)) return;
+            try
+            {
+                if (_patchedStaticMethods.Add(method))
+                    _harmony.Patch(method, prefix: prefix);
+                blocked.Add(method);
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning($"拦截 {method.DeclaringType?.FullName}.{method.Name} 失败: {ex.Message}");
+            }
         }
 
         private void ApplyStaticSwitches(StaticSystemState state)
@@ -348,7 +500,7 @@ namespace DemosaicPlugin
             if (state.BlockedMethods != null)
                 for (int i = 0; i < state.BlockedMethods.Length; i++) blocked.Add(state.BlockedMethods[i].Name);
 
-            _log.LogInfo($"已关闭静态马赛克系统: {state.Type.FullName}" +
+            _log.LogInfo($"已关闭静态马赛克系统{(state.AutoDiscovered ? "（自动发现）" : "")}: {state.Type.FullName}" +
                          $" | 开关置 false: {(names.Count > 0 ? string.Join(",", names) : "无")}" +
                          $" | 已拦截: {(blocked.Count > 0 ? string.Join(",", blocked) : "无")}");
         }

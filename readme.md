@@ -93,6 +93,21 @@ Spread/ColorRows/CellColor/Composite/Solid，shader 由 `Resources.Load("Genital
 > 注意：若该游戏的私密部位**贴图本身**已是马赛克（如 INWATCH 的 `*_pussy_*` 为 32×32 放大到 2048 的像素块），
 > 关掉 Pass 只能去掉屏幕空间叠加层，贴图里的块状像素仍要靠替换贴图解决——模型与 UV 没有问题，重新建模无效。
 
+**通用自动发现（1.8.2 起，默认开启，不需要游戏前缀）**：`EnableStaticMosaicAutoDiscover=true` 时，插件扫描所有已加载
+程序集（IL2CPP 下额外按名加载 `Assembly-CSharp` interop），挑出同时满足以下三点的类型：
+
+1. 静态类：`Abstract + Sealed`、基类 `System.Object`；
+2. 短名（不含命名空间）命中 `StaticMosaicAutoTypePatterns`（默认 `GenitalMosaic`：`RosyutsuH.GenitalMosaic`、
+   `InWatch.Rendering.GenitalMosaic`，以及任意命名空间的 `*GenitalMosaic` 都会命中）；
+3. 至少有一个静态方法签名为 `(ScriptableRenderContext, Camera)` 或 `(ScriptableRenderContext, List<Camera>)`
+   （URP 的每相机 / 每帧回调；**按签名收集，不依赖方法名**，`OnBeginCamera` 与 `OnBeginCameraRendering` /
+   `OnBeginContextRendering` 都能自动拦截），或显式配置了 `StaticMosaicBlockMethods` 里的方法名。
+
+命中的类型与显式配置去重后统一处理：强制 `StaticMosaicSwitchMembers` 里的静态 bool 为 `false`（没有该成员就只拦截），
+并给回调挂 Prefix 返回 `false`（Pass 永不入队），日志会标注 `已关闭静态马赛克系统（自动发现）: <全名> | ...`。
+换新游戏时只要它沿用“静态类 + URP 全屏 Pass”的写法且类型名含 `GenitalMosaic`，零配置即生效；命名不同就改
+`StaticMosaicAutoTypePatterns`，完全不需写命名空间前缀。显式 `StaticMosaicTypeNames` 仍保留，可作兜底或关闭自动发现后使用。
+
 > 不 Hook 材质 setter 的那条 IL2CPP 递归崩溃结论与此无关：那边是 DMD 包装器“回原方法”又落进同一 detour；
 > 这里 Prefix 返回 false 根本不进原方法，不存在自递归。
 
@@ -187,7 +202,9 @@ Spread/ColorRows/CellColor/Composite/Solid，shader 由 `Resources.Load("Genital
 | `MosaicMaterialShaderKeywords` | *(空)* | 限定仅处理 Shader 名含此关键词的材质（留空表示不限制） |
 | `EnableMosaicKeywordOff` | `true` | 同时关闭材质局部与全局的马赛克 Shader Keyword（含 `[Toggle]` 关键字与 `LID_MOSAIC`） |
 | `EnableStaticMosaicOff` | `true` | 关闭整局共用的静态马赛克系统（URP 全屏 Pass 型，详见“第五条处理路径”） |
-| `StaticMosaicTypeNames` | `RosyutsuH.GenitalMosaic,InWatch.Rendering.GenitalMosaic` | 目标静态类型全名（逗号分隔），找不到会每 5 秒重试（上限 6 次，新程序集加载后自动重试） |
+| `EnableStaticMosaicAutoDiscover` | `true` | 自动发现静态马赛克系统：按类型短名匹配 + URP 回调签名识别，不需要游戏命名空间前缀 |
+| `StaticMosaicAutoTypePatterns` | `GenitalMosaic` | 自动发现匹配的类型短名关键词（逗号分隔，不区分大小写）；候选必须同时是静态类且带 URP 每相机回调 |
+| `StaticMosaicTypeNames` | `RosyutsuH.GenitalMosaic,InWatch.Rendering.GenitalMosaic` | 显式指定的静态类型全名（逗号分隔）；开启自动发现时可不填，找不到会每 5 秒重试（上限 6 次，新程序集加载后自动重试） |
 | `StaticMosaicSwitchMembers` | `Enabled` | 要强制置 `false` 的静态 bool 成员名（逗号分隔，属性/字段都支持）；无此成员的实现（INWATCH）只靠方法拦截 |
 | `StaticMosaicBlockMethods` | `OnBeginCamera,OnBeginCameraRendering,OnBeginContextRendering` | 要整段跳过的静态方法名（逗号分隔，典型是 URP 每相机回调） |
 | `StaticMosaicRecheckInterval` | `1` | 静态系统复查间隔（秒），`0` 禁用 |
